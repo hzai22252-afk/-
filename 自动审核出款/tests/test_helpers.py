@@ -84,9 +84,10 @@ class TestParse(unittest.TestCase):
 
 class TestSites(unittest.TestCase):
     def test_default_sites(self):
-        self.assertEqual(CFG["sites"], ['ck7-000000', 'no7-000000', 'o77-000000', 'ku8-000000', 'boss7-000000', 'po7-000000', 'bb7-000000', 'kk4-000000', 'sq7-000000', '9n-000000', 'td7-000000', 'f12-000000', '7x-000000', '88k-000000', 'gd7-000000', '777max-000000', '2257-000000', 'og7-000000', 'bj7-000000', 'n7-000000', 'm7-000000', '7r-000000', 'zx7-000000', 'x8-000000', 'qx7-000000', '767-000000', 'fx7-000000', 'u9-000000', 'r9-000000', 'fg7-000000', '87b-000000', 'bm9-000000', 'bxq-000000', 'mx9-000000', 'betano7-000000', 'l7-000000', 'lm7-000000', 't7c-000000', 'x7x-000000', 'bcz-000000'])
+        self.assertEqual(CFG["sites"], ['ck7-000000', 'no7-000000', 'o77-000000', 'ku8-000000', 'po7-000000', 'bb7-000000', 'kk4-000000', 'sq7-000000', '9n-000000', 'td7-000000', 'f12-000000', '7x-000000', '88k-000000', 'gd7-000000', '777max-000000', '2257-000000', 'og7-000000', 'bj7-000000', 'n7-000000', 'm7-000000', '7r-000000', 'zx7-000000', 'x8-000000', 'qx7-000000', '767-000000', 'fx7-000000', 'u9-000000', 'r9-000000', 'fg7-000000', '87b-000000', 'bm9-000000', 'bxq-000000', 'mx9-000000', 'betano7-000000', 'l7-000000', 'lm7-000000', 't7c-000000', 'x7x-000000', 'bcz-000000'])
         self.assertEqual(A.site_url(CFG, "ck7-000000"), "https://ck7-000000.example.invalid/?#/layout/payment/paymentWithdraw")
         A.validate_site("m7-000000")  # 用户已加入，不再按 M7 前缀拒绝
+        self.assertFalse(any(A.closed_site_code(s) in A.CLOSED_SITES for s in CFG["sites"]))  # 已关闭的平台（boss7）已跳过
 
     def test_forbidden(self):
         A.validate_site("ck7-000000")  # 用户已同意加入

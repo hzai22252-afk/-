@@ -32,7 +32,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 import rules
@@ -363,6 +363,35 @@ def deep_merge(base: Dict[str, Any], over: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+# 已关闭的平台（2026-12-10：boss7 已关闭）。只写站名（站名第一个 - 前面那段），不写网址、不写登录信息。
+# 读站点列表时自动跳过这些站，所以 config.json 的 sites 里就算还留着它，也不会去跑。不分大小写。
+CLOSED_SITES = {"boss7"}
+_CLOSED_SITE_LOGGED: Set[str] = set()
+
+
+def closed_site_code(site: str) -> str:
+    """站名/域名/网址 -> 站名（主机名第一段里第一个 - 前面那段），小写。例如 boss7-xxxx -> boss7。"""
+    s = str(site).strip().lower()
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s)
+    s = re.split(r"[/?#]", s, maxsplit=1)[0]
+    s = s.split(":")[0].strip(".")
+    return s.split(".")[0].split("-")[0]
+
+
+def drop_closed_sites(sites: Sequence[str]) -> List[str]:
+    """去掉 CLOSED_SITES 里的站；每个被跳过的站名只提示一次。"""
+    kept: List[str] = []
+    for s in sites:
+        code = closed_site_code(s)
+        if code in CLOSED_SITES:
+            if code not in _CLOSED_SITE_LOGGED:
+                _CLOSED_SITE_LOGGED.add(code)
+                print(f"{code} 平台已关闭，跳过", flush=True)
+            continue
+        kept.append(s)
+    return kept
+
+
 def load_config(path: Optional[str]) -> Dict[str, Any]:
     with open(os.path.join(HERE, "config.example.json"), encoding="utf-8") as f:
         cfg = json.load(f)
@@ -371,6 +400,7 @@ def load_config(path: Optional[str]) -> Dict[str, Any]:
             cfg = deep_merge(cfg, json.load(f))
     for s in cfg["sites"]:
         validate_site(s)
+    cfg["sites"] = drop_closed_sites(cfg["sites"])
     if "checkbox" not in cfg["selectors"]["row_checkbox"].lower():
         raise ValueError("selectors.row_checkbox 必须是勾选框（要包含 checkbox 字样），防止误点别的格子")
     return cfg

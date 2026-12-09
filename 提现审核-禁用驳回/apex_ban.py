@@ -180,6 +180,35 @@ def parse_site_line(line: str, base_domain: str = "") -> Optional[str]:
     return s
 
 
+# 已关闭的平台（2026-12-10：boss7 已关闭）。只写站名（站名第一个 - 前面那段），不写网址、不写登录信息。
+# 读站点列表时自动跳过这些站，所以 sites.txt / config.json 里就算还留着它，也不会去跑。不分大小写。
+CLOSED_SITES = {"boss7"}
+_CLOSED_SITE_LOGGED: Set[str] = set()
+
+
+def closed_site_code(site: str) -> str:
+    """站名/域名/网址 -> 站名（主机名第一段里第一个 - 前面那段），小写。例如 boss7-xxxx -> boss7。"""
+    s = str(site).strip().lower()
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s)
+    s = re.split(r"[/?#]", s, maxsplit=1)[0]
+    s = s.split(":")[0].strip(".")
+    return s.split(".")[0].split("-")[0]
+
+
+def drop_closed_sites(sites: Sequence[str]) -> List[str]:
+    """去掉 CLOSED_SITES 里的站；每个被跳过的站名只提示一次。"""
+    kept: List[str] = []
+    for s in sites:
+        code = closed_site_code(s)
+        if code in CLOSED_SITES:
+            if code not in _CLOSED_SITE_LOGGED:
+                _CLOSED_SITE_LOGGED.add(code)
+                print(f"{code} 平台已关闭，跳过", flush=True)
+            continue
+        kept.append(s)
+    return kept
+
+
 def parse_sites_text(text: str, base_domain: str = "") -> Tuple[List[str], List[str]]:
     """sites.txt 全文 -> (站名列表(去重、保持顺序), 看不懂的行)。"""
     sites: List[str] = []
@@ -192,7 +221,7 @@ def parse_sites_text(text: str, base_domain: str = "") -> Tuple[List[str], List[
             continue
         if s and s not in sites:
             sites.append(s)
-    return sites, bad
+    return drop_closed_sites(sites), bad
 
 
 def site_host(cfg: Dict[str, Any], site: str) -> str:
