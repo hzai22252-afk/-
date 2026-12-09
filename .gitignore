@@ -1,0 +1,10 @@
+config.json
+sites.txt
+browser-profile/
+venv/
+logs/
+state*.json
+__pycache__/
+*.pyc
+.pytest_cache/
+_bak_*/

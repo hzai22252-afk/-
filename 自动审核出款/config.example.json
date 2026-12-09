@@ -1,0 +1,185 @@
+{
+  "_说明": "复制这个文件为 config.json 再改。以 _ 开头的键只是注释，程序会忽略。TODO 标记的是你必须对着真实页面确认/填写的选择器。",
+  "dry_run": true,
+  "_dry_run说明": "true=只读表、只打印判断，不点任何勾选框和按钮。要真的提交，必须命令行加 --submit。",
+  "timezone": "Asia/Yerevan",
+  "report_txt_path": "",
+  "_report_txt_path说明": "每圈汇报追加到这个文本（UTF-8 带 BOM）。空=当前用户桌面上的 APEX审核报告.txt。也可以填绝对路径。",
+  "browser_zoom_percent": 75,
+  "_browser_zoom_percent说明": "浏览器自带缩放（和 Chrome 缩放气泡、Ctrl+减号 一样），每次启动前写进浏览器配置里，所有站的页面都套用。100=不缩放。",
+  "base_domain": "",
+  "path": "/?#/layout/payment/paymentWithdraw",
+  "sites": [
+    "ck7-000000",
+    "no7-000000",
+    "o77-000000",
+    "ku8-000000",
+    "boss7-000000",
+    "po7-000000",
+    "bb7-000000",
+    "kk4-000000",
+    "sq7-000000",
+    "9n-000000",
+    "td7-000000",
+    "f12-000000",
+    "7x-000000",
+    "88k-000000",
+    "gd7-000000",
+    "777max-000000",
+    "2257-000000",
+    "og7-000000",
+    "bj7-000000",
+    "n7-000000",
+    "m7-000000",
+    "7r-000000",
+    "zx7-000000",
+    "x8-000000",
+    "qx7-000000",
+    "767-000000",
+    "fx7-000000",
+    "u9-000000",
+    "r9-000000",
+    "fg7-000000",
+    "87b-000000",
+    "bm9-000000",
+    "bxq-000000",
+    "mx9-000000",
+    "betano7-000000",
+    "l7-000000",
+    "lm7-000000",
+    "t7c-000000",
+    "x7x-000000",
+    "bcz-000000"
+  ],
+  "_sites说明": "按这个顺序审。程序仍拒绝 tadagana / saas-mx 域名。",
+  "user_data_dir": "browser-profile",
+  "state_file": "state.json",
+  "log_dir": "logs",
+  "browser_channel": "",
+  "_browser_channel说明": "空=用 playwright 自带的 Chromium；想用本机 Chrome 就填 \"chrome\"。",
+  "round_delay_s": 5,
+  "_round_delay_s说明": "一圈结束后等几秒再开下一圈（手册是马上开下一圈，试运行时建议保持 5 以上）。",
+  "reread_wait_s": 0,
+  "_reread_wait_s说明": "查询后显示 0 条时，等几秒再读一次（不二次点查询、不刷新）。0=不等、也不多读一次，立刻去下一站。关联数显示「-」时的重读不受这项影响。",
+  "query_timeout_s": 8,
+  "read_toast": false,
+  "_read_toast说明": "false=点确定后不等提示（手册第三节第9条）；统计按点确定的批量笔数。true=最多等 3 秒读「成功M/失败N」，按成功数记。",
+  "hold_group_ignore_zero_deposit": false,
+  "_hold_group说明": "手册没写今日充值=0 的单算不算扣住组。false=按字面全算(多留，更保守)；true=今日充值=0 的单不算扣住组。",
+  "columns": {
+    "_说明": "表头名 -> 逻辑列。完全匹配（去掉空白后），不是包含匹配，所以「提现金额」不会和「总提现」混。可以写多个别名，按顺序找。找不到或重名会报错并跳过这个站。",
+    "uid": [
+      "UID"
+    ],
+    "order_no": [
+      "平台订单号"
+    ],
+    "status": [
+      "状态"
+    ],
+    "acct_status": [
+      "账号状态"
+    ],
+    "user_type": [
+      "用户类型"
+    ],
+    "amount": [
+      "提现金额"
+    ],
+    "balance_after": [
+      "提现后余额"
+    ],
+    "deposit_today": [
+      "今日充值"
+    ],
+    "deposit_count": [
+      "今日充值次数"
+    ],
+    "bet_today": [
+      "今日下注金额",
+      "今日下注"
+    ],
+    "total_deposit": [
+      "总充值"
+    ],
+    "total_withdraw": [
+      "总提现"
+    ],
+    "ip": [
+      "同IP数"
+    ],
+    "device": [
+      "同设备数"
+    ],
+    "cpf": [
+      "同CPF数"
+    ],
+    "channel": [
+      "渠道",
+      "提现渠道",
+      "支付渠道"
+    ]
+  },
+  "selectors": {
+    "_说明": "全部是 CSS 选择器（TODO：默认值是按 Element UI 猜的，必须在真实页面上用开发者工具确认）。",
+    "login_indicator": "input[type='password']",
+    "_login_indicator": "TODO 登录页才会出现的元素。出现它就暂停，等你手动登录。",
+    "table": ".el-table",
+    "table_must_have_header": "UID",
+    "_table": "TODO 页面上表格的选择器；程序会选「表头里有 UID」的那一个。",
+    "table_header_cells": ".el-table__header-wrapper th",
+    "table_body_rows": ".el-table__body-wrapper tbody tr",
+    "row_cells": "td",
+    "_table_注": "TODO 表头单元格 / 数据行 / 行内单元格。固定列(el-table__fixed)的重复表格不要选进来。",
+    "row_checkbox": "td:first-child .el-checkbox",
+    "_row_checkbox": "TODO 每行最前面的勾选框（只点这个，绝不点同IP/同设备/同CPF 的数字）。必须包含 checkbox 字样，否则程序拒绝运行。",
+    "row_checkbox_checked": ".el-checkbox.is-checked",
+    "_row_checkbox_checked": "TODO 行内「已勾选」状态的选择器（在行里找得到=已勾选）。",
+    "loading_mask": ".el-loading-mask",
+    "status_select": ".el-select",
+    "_status_select": "TODO 状态下拉框。程序读：页面上可见的下拉框里有没有显示「待审核」的。",
+    "page_size_input": ".el-pagination__sizes",
+    "_page_size_input": "TODO 每页条数下拉框里的输入框，读它的值，里面要有 100。",
+    "pager_total": ".el-pagination__total",
+    "pager_next": ".el-pagination .btn-next",
+    "_pager": "TODO 「共 N 条」文字 / 下一页按钮。多于一页时试运行会翻页读完；--submit 只处理第 1 页。",
+    "btn_query": "",
+    "btn_batch_approve": "",
+    "btn_batch_reject": "",
+    "_btn": "留空=按按钮上的文字找（get_by_role button，文字必须完全一致：查询 / 批量通过 / 批量拒绝）。如果按钮不是 <button>，TODO 在这里填 CSS。程序点之前会再核对按钮文字。",
+    "dialog_root": ".el-overlay.is-message-box, .el-overlay.el-modal-dialog, .el-message-box__wrapper, .el-dialog__wrapper",
+    "dialog_title": ".el-dialog__title, .el-message-box__title",
+    "dialog_body": ".el-dialog__body, .el-message-box__message",
+    "dialog_buttons": "button",
+    "_dialog": "2026-12-03 在 o77 校准：批量通过是 .el-overlay.is-message-box（按钮 取消/确定）；批量拒绝是 .el-overlay.el-modal-dialog（按钮 取消/确认拒绝）。只匹配外壳，不要把里面的 .el-message-box/.el-dialog 也写进来，否则会数成两个。旧版 __wrapper 作兜底。",
+    "form_item": ".el-form-item",
+    "form_item_input": "input",
+    "_form_item": "2026-12-03 在 o77 校准：倍数是 .el-form-item 里的 input.el-input__inner（默认 0.00，输入 2 后显示 2.00）；备注是 textarea.el-textarea__inner，程序读备注时本来就会找 input 和 textarea。",
+    "popups": ".el-message-box__wrapper, .el-message, .el-notification, .el-dialog__wrapper, .el-overlay.is-message-box, .el-overlay.el-modal-dialog",
+    "_popups": "错误提示/弹窗。可见文字含 网络错误/请求失败/身份认证失败 就停下（不点确定）。已加上 Element Plus 的 overlay。",
+    "toast": ".el-message",
+    "_toast": "点确定后的「成功M/失败N」提示（只有 read_toast=true 才用）。2026-12-03 校准没有真提交，toast 样子还没在真实页面上见过，默认仍不读 toast。",
+    "pager_prev": ".el-pagination .btn-prev"
+  },
+  "texts": {
+    "pending_status": "待审核",
+    "title_approve": "批量通过",
+    "title_reject": "批量拒绝",
+    "approve_confirm_button": "确定",
+    "reject_confirm_button": "确认拒绝",
+    "cancel_button": "取消",
+    "multiplier_label": "追加打码量倍数",
+    "multiplier_accept": [
+      "2.00"
+    ],
+    "_multiplier_accept": "倍数框读出来必须是这里面的字（默认只认 2.00）。如果这个后台输入 2 后框里显示的是 2 而不是 2.00，才考虑加 \"2\"（要先问过用户）。",
+    "remark_label": "备注",
+    "fatal_popup_words": [
+      "网络错误",
+      "请求失败",
+      "身份认证失败"
+    ]
+  },
+  "stop_on_pageerror": true,
+  "_stop_on_pageerror说明": "true=页面出现脚本错误(pageerror)或原生 alert/confirm 弹窗时停下并响铃。"
+}
