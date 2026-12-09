@@ -2054,6 +2054,253 @@ def write_round_log(bot: BanBot, day: str, round_no: int, results: Sequence[Site
     return bot._write_log(f"round-{day}-{round_no}", data)
 
 
+def run_one_site(bot: "BanBot", site: str) -> Tuple[SiteBan, Optional[str], str]:
+    """跑一个站，把原来循环里的出错处理原样搬过来。
+    返回 (结果, 要整个停下的原因或 None, 种类)：种类 ok / no_table / closed / skip / fatal。"""
+    closed = False
+    try:
+        res = bot.do_site(site)
+        kind = "ok"
+    except SiteSkip as e:
+        cur = getattr(bot, "cur", None)
+        res = cur if (cur is not None and cur.site == site) else SiteBan(site)
+        res.skipped = str(e) if not (res.rejected or res.groups) else None
+        if res.skipped is None:
+            res.notes.append(f"中途跳过：{e}")
+        print(f"  跳过：{e}", flush=True)
+        kind = "no_table" if NO_TABLE_TEXT in str(e) else "skip"
+    except FatalStop as e:
+        cur = getattr(bot, "cur", None)
+        res = cur if (cur is not None and cur.site == site) else SiteBan(site)
+        res.notes.append(f"出错后整个脚本停下：{e}")
+        return res, str(e), "fatal"
+    except Exception as e:
+        if type(e).__module__.startswith("playwright"):
+            res = SiteBan(site, skipped=f"页面操作出错 {type(e).__name__}: {str(e)[:120]}")
+            print(f"  跳过：{res.skipped}", flush=True)
+            closed = is_closed_error(e)
+            kind = "skip"
+        else:
+            raise
+    cur = getattr(bot, "cur", None)
+    rec = cur if (cur is not None and cur.site == site) else res
+    acted = bool(rec.rejected or rec.groups or getattr(rec, "direct_banned", None)
+                 or res.rejected or res.groups or getattr(res, "direct_banned", None))   # 这个站这圈已经驳回/禁过
+    if kind != "no_table":
+        texts = [res.skipped or ""] + [str(n) for n in (getattr(res, "notes", None) or [])]
+        if any(NO_TABLE_TEXT in t for t in texts):
+            kind = "no_table"
+    if not closed:
+        texts = [res.skipped or ""] + [str(n) for n in (getattr(res, "notes", None) or [])]
+        closed = any(text_says_closed(t) for t in texts)
+    if not closed and kind != "ok" and not acted:
+        # 被关掉的错误可能在里面被吞掉、变成别的跳过原因：直接看看浏览器/这个站的标签页还在不在。
+        # 这个站已经禁过/驳回过的，不再重试，免得重复操作。
+        if not browser_alive(bot.ctx):
+            closed = True
+        else:
+            pg = bot.pages.get(site)
+            if pg is not None and not page_alive(pg):
+                closed = True
+    if closed:
+        kind = "skip" if acted else "closed"     # 已经驳回/禁过的站不重试，下一圈再来
+    return res, None, kind
+
+
+# ---------------------------------------------------------------------------
+# 浏览器自动恢复（20261209h）：浏览器/窗口被关掉后自动重新打开，不再一直空转
+# 只处理「出错之后怎么办」，不改任何禁用/驳回规则、阈值和点哪些按钮。
+# ---------------------------------------------------------------------------
+NO_TABLE_TEXT = "没有看到提现订单表格"
+NO_TABLE_STREAK_LIMIT = 5          # 连续这么多个站都「没有看到提现订单表格」→ 当作浏览器坏了/掉登录，重开一次
+RELAUNCH_ATTEMPTS = 3              # 重新打开浏览器最多试几次
+RELAUNCH_RETRY_WAIT_S = 3.0
+
+
+def is_closed_error(e: BaseException) -> bool:
+    """是不是「页面/浏览器/窗口被关掉了」这类错误。"""
+    if type(e).__name__ == "TargetClosedError":
+        return True
+    msg = str(e)
+    return ("has been closed" in msg or "Target closed" in msg
+            or "Failed to open a new tab" in msg or "Browser closed" in msg)
+
+
+def text_says_closed(text: Any) -> bool:
+    t = str(text or "")
+    return ("TargetClosedError" in t or "has been closed" in t or "Target closed" in t
+            or "Failed to open a new tab" in t)
+
+
+def browser_alive(ctx: Any) -> bool:
+    """浏览器（持久窗口）还活着吗。注意：浏览器进程被杀时 page.is_closed() 和 browser.is_connected()
+    都可能还是「正常」，但 ctx.pages 会变成空的；所以再用一次很轻的 evaluate 探一下。"""
+    if ctx is None:
+        return False
+    try:
+        b = getattr(ctx, "browser", None)
+        if b is not None and not b.is_connected():
+            return False
+    except Exception as e:
+        if is_closed_error(e):
+            return False
+    try:
+        pages = list(ctx.pages)
+    except Exception:
+        return False
+    if not pages:
+        return False
+    for pg in pages:
+        try:
+            if pg.is_closed():
+                continue
+            pg.evaluate("1")
+            return True
+        except Exception as e:
+            if is_closed_error(e):
+                continue
+            return True                      # 别的错误（比如正在跳转），不当成浏览器死了
+    return False
+
+
+def page_alive(page: Any) -> bool:
+    if page is None:
+        return False
+    try:
+        if page.is_closed():
+            return False
+        page.evaluate("1")
+        return True
+    except Exception as e:
+        return not is_closed_error(e)
+
+
+def remove_stale_profile_locks(udd: str) -> List[str]:
+    """只删「已经没有进程在用」的 SingletonLock/Socket/Cookie。有浏览器在用这个资料夹就不删。"""
+    removed: List[str] = []
+    lock = os.path.join(udd, "SingletonLock")
+    if not os.path.lexists(lock):
+        return removed
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return removed
+    m = re.search(r"-(\d+)$", target)
+    host = target[:m.start()] if m else ""
+    if m and (not host or host == os.uname().nodename):
+        try:
+            os.kill(int(m.group(1)), 0)
+            return removed                   # 那个进程还在，锁不是旧的
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return removed
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        path = os.path.join(udd, name)
+        try:
+            if os.path.lexists(path):
+                os.remove(path)
+                removed.append(name)
+        except OSError:
+            pass
+    return removed
+
+
+class BrowserKeeper:
+    """记住怎么开浏览器；浏览器被关掉时用同样的设置、同一个资料夹重新打开。"""
+
+    def __init__(self, p: Any, cfg: Dict[str, Any], sites: Sequence[str], bot: Optional["BanBot"] = None):
+        self.p = p
+        self.cfg = cfg
+        self.sites = list(sites)
+        self.bot = bot
+        self.relaunches = 0
+
+    def launch(self) -> Any:
+        kwargs: Dict[str, Any] = dict(headless=False, no_viewport=True, args=["--start-maximized"])
+        if self.cfg.get("browser_channel"):
+            kwargs["channel"] = self.cfg["browser_channel"]
+        udd = os.path.join(HERE, self.cfg["user_data_dir"])
+        print("缩放：" + set_profile_browser_zoom(udd, float(self.cfg.get("browser_zoom_percent", 100) or 100),
+                                              [site_host(self.cfg, x) for x in self.sites]), flush=True)
+        return self.p.chromium.launch_persistent_context(udd, **kwargs)
+
+    def _drop_dead_site_page(self, site: str) -> None:
+        """浏览器还活着，只是这个站的标签页被关了：丢掉这个站记下的标签页，下次给它开一个新标签页。"""
+        bot = self.bot
+        if bot is None:
+            return
+        bot.pages.pop(site, None)
+        bot.visited.discard(site)
+
+    def relaunch(self, site: Optional[str] = None, allow_drop_tab: bool = True, quiet_alive: bool = False) -> bool:
+        """浏览器死了就整个重开；浏览器还活着只是这个站的标签页没了，就只换这个站的标签页。返回是否处理了。
+        quiet_alive=True：浏览器还活着时什么都不动、不打印（连续看不到表格的保险用）。"""
+        bot = self.bot
+        old = bot.ctx if bot is not None else None
+        if browser_alive(old):
+            if quiet_alive:
+                return False
+            if site is not None and allow_drop_tab:
+                self._drop_dead_site_page(site)
+                print("  这个站的标签页被关掉了（浏览器还在），已给它开新标签页重试", flush=True)
+                return True
+            return False
+        udd = os.path.join(HERE, self.cfg["user_data_dir"])
+        try:
+            if old is not None:
+                old.close()
+        except Exception:
+            pass
+        last_err: Optional[BaseException] = None
+        for attempt in range(RELAUNCH_ATTEMPTS):
+            try:
+                ctx = self.launch()
+            except Exception as e:
+                last_err = e
+                removed = remove_stale_profile_locks(udd)
+                if removed:
+                    print(f"  清掉了没人用的旧锁：{'、'.join(removed)}", flush=True)
+                if attempt + 1 < RELAUNCH_ATTEMPTS:
+                    time.sleep(RELAUNCH_RETRY_WAIT_S)
+                continue
+            show_browser_windows(ctx)
+            if bot is not None:
+                bot.ctx = ctx
+                bot.pages.clear()
+                bot.visited.clear()
+            self.relaunches += 1
+            print("浏览器被关掉了，已自动重新打开", flush=True)
+            return True
+        print(f"浏览器被关掉了，但自动重新打开失败（试了 {RELAUNCH_ATTEMPTS} 次）："
+              f"{type(last_err).__name__}: {str(last_err)[:120]}。下一圈再试。", flush=True)
+        return False
+
+
+class NoTableWatch:
+    """连续多个站都「没有看到提现订单表格」的保险：到 5 个就重开一次浏览器；重开后还是看不到就提示可能掉登录。"""
+
+    def __init__(self, limit: int = NO_TABLE_STREAK_LIMIT):
+        self.limit = limit
+        self.streak = 0
+        self.relaunched = False          # 这一段连续看不到表格里，已经重开过一次
+
+    def site_ok(self) -> None:
+        self.streak = 0
+        self.relaunched = False
+
+    def no_table(self) -> str:
+        """返回 'relaunch'（该重开）、'warn'（重开后仍看不到，提示一次）、''（什么都不做）。"""
+        self.streak += 1
+        if self.streak < self.limit:
+            return ""
+        self.streak = 0
+        if not self.relaunched:
+            self.relaunched = True
+            return "relaunch"
+        return "warn"
+
+
 def run(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     sites, bad = load_sites(cfg)
@@ -2079,15 +2326,12 @@ def run(args: argparse.Namespace) -> int:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        kwargs: Dict[str, Any] = dict(headless=False, no_viewport=True, args=["--start-maximized"])
-        if cfg.get("browser_channel"):
-            kwargs["channel"] = cfg["browser_channel"]
-        udd = os.path.join(HERE, cfg["user_data_dir"])
-        print("缩放：" + set_profile_browser_zoom(udd, float(cfg.get("browser_zoom_percent", 100) or 100),
-                                              [site_host(cfg, x) for x in sites]), flush=True)
-        ctx = p.chromium.launch_persistent_context(udd, **kwargs)
+        keeper = BrowserKeeper(p, cfg, sites)
+        ctx = keeper.launch()
         show_browser_windows(ctx)
         bot = BanBot(cfg, ctx, live_reject, live_ban, calibrate_ban=args.calibrate_ban, state=state)
+        keeper.bot = bot
+        watch = NoTableWatch()
         rounds_done = 0
         try:
             while True:
@@ -2108,29 +2352,33 @@ def run(args: argparse.Namespace) -> int:
                     if stop_requested():
                         break
                     print(f"-- {site_short(site)} ...", flush=True)
-                    try:
-                        res = bot.do_site(site)
-                    except SiteSkip as e:
-                        cur = getattr(bot, "cur", None)
-                        res = cur if (cur is not None and cur.site == site) else SiteBan(site)
-                        res.skipped = str(e) if not (res.rejected or res.groups) else None
-                        if res.skipped is None:
-                            res.notes.append(f"中途跳过：{e}")
-                        print(f"  跳过：{e}", flush=True)
-                    except FatalStop as e:
-                        fatal = str(e)
-                        cur = getattr(bot, "cur", None)
-                        res = cur if (cur is not None and cur.site == site) else SiteBan(site)
-                        res.notes.append(f"出错后整个脚本停下：{e}")
-                        results.append(res)
-                        break
-                    except Exception as e:
-                        if type(e).__module__.startswith("playwright"):
-                            res = SiteBan(site, skipped=f"页面操作出错 {type(e).__name__}: {str(e)[:120]}")
-                            print(f"  跳过：{res.skipped}", flush=True)
-                        else:
-                            raise
+                    res, fatal, kind = run_one_site(bot, site)
+                    if fatal is None and kind == "closed":
+                        # 浏览器/标签页被关掉了：重新打开后，这个站再试一次
+                        if keeper.relaunch(site):
+                            print(f"-- {site_short(site)} 重新打开后再试一次 ...", flush=True)
+                            res, fatal, kind = run_one_site(bot, site)
+                    if fatal is None:
+                        if kind == "no_table":
+                            act = watch.no_table()
+                            if act == "relaunch":
+                                print(f"  连续 {watch.limit} 个站都「{NO_TABLE_TEXT}」，当作浏览器坏了或掉登录，重新打开一次浏览器", flush=True)
+                                if keeper.relaunch(site, quiet_alive=True) and browser_alive(bot.ctx):
+                                    print(f"-- {site_short(site)} 重新打开后再试一次 ...", flush=True)
+                                    res, fatal, kind = run_one_site(bot, site)
+                                    if fatal is None and kind == "ok":
+                                        watch.site_ok()
+                                    elif fatal is None:
+                                        print("浏览器恢复后仍看不到表格，可能掉登录", flush=True)
+                                else:
+                                    print("浏览器恢复后仍看不到表格，可能掉登录", flush=True)
+                            elif act == "warn":
+                                print("浏览器恢复后仍看不到表格，可能掉登录", flush=True)
+                        elif kind == "ok":
+                            watch.site_ok()
                     results.append(res)
+                    if fatal is not None:
+                        break
                     if args.calibrate_ban and bot.calibrated_once:
                         break
                 end = datetime.now(tz)
