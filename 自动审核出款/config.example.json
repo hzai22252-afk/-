@@ -181,5 +181,28 @@
     ]
   },
   "stop_on_pageerror": true,
-  "_stop_on_pageerror说明": "true=页面出现脚本错误(pageerror)或原生 alert/confirm 弹窗时停下并响铃。"
+  "_stop_on_pageerror说明": "true=页面出现脚本错误(pageerror)或原生 alert/confirm 弹窗时停下并响铃。",
+  "kill_channel_rule": {
+    "_说明": "站点+渠道黑名单（2026-12-09，和用户电脑上 提现审核-禁用 脚本一致）：待审核单只要 站点 和 渠道号 同时命中下面名单，不看金额、不看用户类型（含网红）、不看充提比，立即在主列表 批量禁用 该账号，再 批量拒绝，追加打码量倍数固定 2.00；本人已禁用的只驳回。站点代码=sites 里站名横杠前面那段（og7-377eky -> og7），不分大小写；渠道号去掉首尾空格后按字符串精确匹配；同一 UID 只禁一次。黑名单站读不到「渠道」列 -> 留。enabled 改成 false 整条规则关闭（14993 回到旧的 r9 只留不动）。reject_multiplier 只是说明，脚本里驳回倍数写死 2.00，改这里不生效。 2026-12-10 新增 9n 渠道 26331：名单写在 rules.py 的 BUILTIN_KILL_CHANNELS 里，和这里的 channels 取并集；这里删掉某一条也不会去掉内置名单，要全关就把 enabled 改成 false。",
+    "enabled": true,
+    "channels": {
+      "og7": [
+        "23858",
+        "15795"
+      ],
+      "n7": [
+        "11722"
+      ],
+      "m7": [
+        "7850"
+      ],
+      "r9": [
+        "14993"
+      ],
+      "9n": [
+        "26331"
+      ]
+    },
+    "reject_multiplier": 2.0
+  }
 }

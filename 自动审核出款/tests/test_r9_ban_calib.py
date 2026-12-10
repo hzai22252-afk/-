@@ -152,6 +152,7 @@ class TestBanButtonGuard(unittest.TestCase):
 class TestReviewSiteHook(unittest.TestCase):
     def run_site(self, tmp, dry_run=False, site=R9, existing=False):
         cfg = A.load_config(None)
+        cfg["kill_channel_rule"] = {"enabled": False}   # 这里测的是旧 r9 14993 校准；渠道黑名单开着时 r9 14993 走黑名单
         cfg["log_dir"] = tmp
         if existing:
             open(os.path.join(tmp, "r9-ban-calib-20261205-000000.json"), "w").write("{}")

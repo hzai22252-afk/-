@@ -9,7 +9,7 @@ rules.py —— APEX 提现订单 待审核 的判断规则（纯函数，不碰
 
 判断顺序（先命中的说了算；以 /home/box/agent-data/workflows/apex/SKILL.md 为准，2026-12-04 增加网红）：
   00  【2026-12-09】站点+渠道黑名单（config.json 的 kill_channel_rule，enabled=true 才生效）
-      og7 23858/15795、n7 11722、m7 7850、r9 14993：命中就 不看金额/用户类型(含网红)/充提比，
+      og7 23858/15795、n7 11722、m7 7850、r9 14993、9n 26331（2026-12-10 新增）：命中就 不看金额/用户类型(含网红)/充提比，
       账号没禁用 -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；本人已禁用 -> 只驳回 2.00。
       黑名单站上读不到「渠道」列 -> 拿不准，留。渠道号去首尾空格后按字符串精确匹配；站点代码=站名横杠前一段，不分大小写。
   0   用户类型含「网红」                 -> 留（排在所有通过/驳回规则前面，禁用也不驳）
@@ -69,6 +69,17 @@ _CHANNEL_RE = re.compile(r"(?<!\d)" + R9_BAN_CHANNEL + r"(?!\d)")
 KILL_CODE_BAN_REJECT = "KILL_CHANNEL_BAN_REJECT"          # 账号没禁用：先禁用，再驳回 2.00
 KILL_CODE_REJECT_DISABLED = "KILL_CHANNEL_REJECT_DISABLED"  # 本人已禁用：只驳回 2.00
 KILL_CODE_UNREADABLE = "KILL_CHANNEL_UNREADABLE"          # 黑名单站读不到渠道列：留
+
+# 2026-12-10 内置名单（写在代码里）：一键升级不覆盖用户自己的 config.json，所以名单写进代码，
+# 和 config.json 的 kill_channel_rule.channels 取并集，老配置的电脑升级后也能拿到 9n 26331。
+# 只在规则开着（kill_channel_rule.enabled 是 true）时生效；enabled 是 false -> 整条规则关。
+BUILTIN_KILL_CHANNELS: Dict[str, Tuple[str, ...]] = {
+    "og7": ("23858", "15795"),
+    "n7": ("11722",),
+    "m7": ("7850",),
+    "r9": ("14993",),
+    "9n": ("26331",),
+}
 
 
 @dataclass(frozen=True)
@@ -175,18 +186,21 @@ def norm_channel(raw: Any) -> str:
 
 
 def kill_channel_map(cfg: Optional[Dict[str, Any]]) -> Dict[str, Tuple[str, ...]]:
-    """kill_channel_rule -> {站点代码: (渠道号, ...)}。没这个键 / enabled 不是 true -> 空（规则关着）。"""
+    """kill_channel_rule -> {站点代码: (渠道号, ...)}。没这个键 / enabled 不是 true -> 空（规则关着）。
+    规则开着时 = 内置名单 BUILTIN_KILL_CHANNELS ∪ config 里的 channels（并集，config 里多写的也算）。"""
     if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
         return {}
+    merged: Dict[str, List[str]] = {site_code(k): list(v) for k, v in BUILTIN_KILL_CHANNELS.items()}
     ch = cfg.get("channels") or {}
-    out: Dict[str, Tuple[str, ...]] = {}
     for k, v in ch.items():
         if str(k).startswith("_"):
             continue
-        vals = tuple(c for c in (norm_channel(x) for x in (v if isinstance(v, (list, tuple)) else [v])) if c)
-        if vals:
-            out[site_code(str(k))] = vals
-    return out
+        vals = [c for c in (norm_channel(x) for x in (v if isinstance(v, (list, tuple)) else [v])) if c]
+        cur = merged.setdefault(site_code(str(k)), [])
+        for c in vals:
+            if c not in cur:
+                cur.append(c)
+    return {k: tuple(v) for k, v in merged.items() if v}
 
 
 def kill_channels_for_site(site: str, cfg: Optional[Dict[str, Any]]) -> Tuple[str, ...]:

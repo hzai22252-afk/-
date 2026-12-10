@@ -188,6 +188,7 @@ class TestLiveFlowStaysDisabled(unittest.TestCase):
 class TestReviewSiteIntegration(unittest.TestCase):
     def test_review_site_r9_14993_is_left_not_rejected(self):
         cfg = A.load_config(None)
+        cfg["kill_channel_rule"] = {"enabled": False}   # 这里测的是旧 r9 14993 规则（只留）；渠道黑名单开着时 r9 14993 走黑名单
         r = A.Reviewer.__new__(A.Reviewer)
         r.cfg, r.sel, r.dry_run, r.cur, r.last_note = cfg, cfg["selectors"], True, None, ""
         rows = [R(uid="1", channel="14993", amount=500), R(uid="2", channel="14993", acct_status="禁用"), R(uid="3", channel="7")]

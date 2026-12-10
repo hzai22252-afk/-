@@ -34,7 +34,8 @@ class TestConfigFile(unittest.TestCase):
         k = cfg["kill_channel_rule"]
         self.assertIs(k["enabled"], True)
         self.assertEqual(k["reject_multiplier"], 2.0)
-        self.assertEqual(rules.kill_channel_map(k), {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",)})
+        self.assertEqual(rules.kill_channel_map(k), {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",),
+                                                     "9n": ("26331",)})   # 9n 26331：2026-12-10 内置名单
         self.assertIn("_说明", k)
         merged = A.load_config(os.path.join(HERE, "config.json"))      # 和 example 合并后也认得
         self.assertTrue(rules.kill_channel_map(merged["kill_channel_rule"]))
@@ -160,7 +161,9 @@ class TestReviewSiteWiring(unittest.TestCase):
 
     def test_switch_off_no_ban(self):
         rows = [R("11111111111", "23858")]
-        for k in (dict(KCFG, enabled=False), None):
+        for k in (dict(KCFG, enabled=False), {"enabled": False}):
+            # 2026-12-10：config.example.json 现在也带 kill_channel_rule（enabled=true），load_config(None) 不再等于「没配」；
+            # 要关整条规则必须明确写 enabled=false
             res, bans, batches, _ = self.run_site("og7-000000", rows, kcfg=k)
             self.assertEqual(bans, [])
             self.assertFalse(res.table[0][1].code.startswith("KILL_"))
@@ -398,6 +401,73 @@ class TestBanGuardAndHelpers(unittest.TestCase):
         self.assertIn("渠道黑名单禁用 1 个号", out)
         out0 = A.format_report(1, datetime(2026, 12, 9, 3, 0), datetime(2026, 12, 9, 3, 5), [A.SiteResult("og7-000000", rejected=2)])
         self.assertNotIn("黑名单", out0)
+
+
+# ---------------------------------------------------------------- 2026-12-10：9n 渠道 26331 内置名单
+OLD_CFG = {"enabled": True, "channels": {"og7": ["23858", "15795"], "n7": ["11722"], "m7": ["7850"], "r9": ["14993"]}}
+FULL = {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",), "9n": ("26331",)}
+
+
+class TestBuiltin9n26331(unittest.TestCase):
+    def test_builtin_list(self):
+        self.assertEqual(rules.BUILTIN_KILL_CHANNELS, FULL)
+
+    def test_old_config_without_9n_still_hits_9n(self):
+        # 一键升级不覆盖用户的 config.json：老配置里没有 9n，代码里的内置名单补上
+        self.assertEqual(rules.kill_channel_map(OLD_CFG), FULL)
+        d = judge_row(R(channel="26331"), site="9n-3hn2k", kill_cfg=OLD_CFG)
+        self.assertEqual((d.verdict, d.code, d.action, d.multiplier), (REJECT, rules.KILL_CODE_BAN_REJECT, rules.ACTION_BAN_REJECT, D("2.00")))
+
+    def test_example_config_turns_rule_on_for_config_without_key(self):
+        ex = json.load(open(os.path.join(HERE, "config.example.json"), encoding="utf-8"))
+        self.assertIs(ex["kill_channel_rule"]["enabled"], True)
+        self.assertEqual(ex["kill_channel_rule"]["channels"]["9n"], ["26331"])
+        merged = A.load_config(None)                      # 只有 example
+        self.assertEqual(rules.kill_channel_map(merged.get("kill_channel_rule")), FULL)
+        with tempfile.TemporaryDirectory() as tmp:        # 用户 config.json 完全没有 kill_channel_rule
+            p = os.path.join(tmp, "config.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"dry_run": True}, f)
+            self.assertEqual(rules.kill_channel_map(A.load_config(p).get("kill_channel_rule")), FULL)
+            with open(p, "w", encoding="utf-8") as f:     # 用户老配置：开着，但没有 9n
+                json.dump({"kill_channel_rule": OLD_CFG}, f)
+            self.assertEqual(rules.kill_channel_map(A.load_config(p).get("kill_channel_rule")), FULL)
+            with open(p, "w", encoding="utf-8") as f:     # 用户明确关掉
+                json.dump({"kill_channel_rule": {"enabled": False}}, f)
+            self.assertEqual(rules.kill_channel_map(A.load_config(p).get("kill_channel_rule")), {})
+
+    def test_9n_26331_disabled_account_reject_only(self):
+        d = judge_row(R(channel="26331", acct_status="禁用"), site="9n-3hn2k", kill_cfg=OLD_CFG)
+        self.assertEqual((d.verdict, d.code), (REJECT, rules.KILL_CODE_REJECT_DISABLED))
+        self.assertNotEqual(d.action, rules.ACTION_BAN_REJECT)
+
+    def test_9n_exact_match_only(self):
+        for site, ch in (("9n-3hn2k", "2633"), ("9n-3hn2k", "263310"), ("9n-3hn2k", "23858"), ("9nn-000000", "26331"),
+                         ("og7-000000", "26331"), ("x7-000000", "26331")):
+            d = judge_row(R(channel=ch), site=site, kill_cfg=OLD_CFG)
+            self.assertFalse(d.code.startswith("KILL_"), (site, ch))
+        for site in ("9N-3HN2K", "9n"):
+            self.assertEqual(judge_row(R(channel=" 26331 "), site=site, kill_cfg=OLD_CFG).code, rules.KILL_CODE_BAN_REJECT, site)
+
+    def test_extra_channels_in_config_kept(self):
+        cfg = {"enabled": True, "channels": {"9n": ["26331", "55555"], "zz7": ["1"]}}
+        m = rules.kill_channel_map(cfg)
+        self.assertEqual(m["9n"], ("26331", "55555"))
+        self.assertEqual(m["zz7"], ("1",))
+        self.assertEqual(m["og7"], ("23858", "15795"))
+
+    def test_enabled_false_turns_builtin_off(self):
+        for cfg in (dict(OLD_CFG, enabled=False), {"enabled": False}):
+            self.assertEqual(rules.kill_channel_map(cfg), {})
+            self.assertFalse(judge_row(R(channel="26331"), site="9n-3hn2k", kill_cfg=cfg).code.startswith("KILL_"))
+
+    def test_review_site_9n_26331_bans_then_rejects(self):
+        w = TestReviewSiteWiring()
+        rows = [R("11111111111", "26331"), R("22222222222", "7")]
+        res, bans, batches, _ = w.run_site("9n-3hn2k", rows, kcfg=OLD_CFG)
+        self.assertEqual(bans, [["11111111111"]])
+        self.assertIn(("reject", ["11111111111"]), batches)
+        self.assertIn(("approve", ["22222222222"]), batches)
 
 
 if __name__ == "__main__":

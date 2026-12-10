@@ -140,3 +140,44 @@ class Wiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- 2026-12-10：9n 渠道 26331 内置名单
+OLD_CFG = {"enabled": True, "channels": {"og7": ["23858", "15795"], "n7": ["11722"], "m7": ["7850"], "r9": ["14993"]}}
+FULL = {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",), "9n": ("26331",)}
+
+
+class Builtin9n26331(unittest.TestCase):
+    def test_builtin_list(self):
+        self.assertEqual(BR.DEFAULT_KILL_CHANNELS, FULL)
+
+    def test_old_config_without_9n_still_hits_9n(self):
+        # 一键升级不覆盖用户的 config.json：老配置里没有 9n，代码里的内置名单补上
+        self.assertEqual(BR.kill_channel_map(OLD_CFG), FULL)
+        got = BR.site_channel_ban_candidates([k(channel="26331")], B.site_short("9n-3hn2k"), "待审核", OLD_CFG)
+        self.assertEqual([(g.order.uid, g.tag) for g in got], [("1729000111", "channel_blacklist")])
+
+    def test_no_kill_rule_key_uses_builtin(self):
+        self.assertEqual(BR.kill_channel_map({}), FULL)
+        self.assertEqual(BR.kill_channel_map(None), FULL)
+        self.assertEqual(len(BR.site_channel_ban_candidates([k(channel="26331")], "9N", "待审核", {})), 1)
+
+    def test_9n_exact_match_only(self):
+        for site, ch in (("9n", "2633"), ("9n", "263310"), ("9n", "23858"), ("9nn", "26331"), ("og7", "26331")):
+            self.assertEqual(BR.site_channel_ban_candidates([k(channel=ch)], site, "待审核", OLD_CFG), [], (site, ch))
+        self.assertEqual(len(BR.site_channel_ban_candidates([k(channel=" 26331 ")], B.site_short("9N-3hn2k"), "待审核", OLD_CFG)), 1)
+
+    def test_enabled_false_turns_builtin_off(self):
+        self.assertEqual(BR.site_channel_ban_candidates([k(channel="26331")], "9n", "待审核", {"enabled": False}), [])
+        self.assertEqual(BR.site_channel_ban_candidates([k()], "og7", "待审核", dict(OLD_CFG, enabled=False)), [])
+
+    def test_extra_channels_in_config_kept(self):
+        m = BR.kill_channel_map({"channels": {"9n": ["26331", "55555"], "zz7": ["1"]}})
+        self.assertEqual(m["9n"], ("26331", "55555"))
+        self.assertEqual(m["zz7"], ("1",))
+        self.assertEqual(m["r9"], ("14993",))
+
+    def test_wiring_direct_candidates_9n(self):
+        b = Wiring().bot({"kill_channel_rule": OLD_CFG})
+        got = b.direct_candidates([k(uid="5", channel="26331"), k(uid="6", channel="7")], B.SiteBan("9n-3hn2k"))
+        self.assertEqual([(d.order.uid, d.tag) for d in got], [("5", "channel_blacklist")])

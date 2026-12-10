@@ -358,6 +358,7 @@ DEFAULT_KILL_CHANNELS: Dict[str, Tuple[str, ...]] = {
     "n7": ("11722",),
     "m7": ("7850",),
     "r9": ("14993",),
+    "9n": ("26331",),      # 2026-12-10 新增
 }
 
 
@@ -367,12 +368,22 @@ def _norm_channel(raw: Any) -> str:
 
 
 def kill_channel_map(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Tuple[str, ...]]:
-    """config 里的 channels -> {站点代码(小写): (渠道号, ...)}。没给 channels 用默认名单。"""
+    """{站点代码(小写): (渠道号, ...)} = 内置名单 DEFAULT_KILL_CHANNELS ∪ config 里的 channels。
+    2026-12-10：一键升级不覆盖用户自己的 config.json，所以内置名单总是算进去（老配置也能拿到 9n 26331）；
+    config 里多写的渠道也算。整条规则的开关在 site_channel_ban_candidates：enabled=false 关掉。"""
+    merged: Dict[str, List[str]] = {k: list(v) for k, v in DEFAULT_KILL_CHANNELS.items()}
     ch = (cfg or {}).get("channels")
-    if ch is None:
-        return dict(DEFAULT_KILL_CHANNELS)
-    return {str(k).strip().lower(): tuple(_norm_channel(x) for x in (v or []) if _norm_channel(x))
-            for k, v in ch.items() if not str(k).startswith("_")}
+    if isinstance(ch, dict):
+        for k, v in ch.items():
+            if str(k).startswith("_"):
+                continue
+            code = str(k).strip().lower()
+            cur = merged.setdefault(code, [])
+            for x in (v or []):
+                c = _norm_channel(x)
+                if c and c not in cur:
+                    cur.append(c)
+    return {k: tuple(v) for k, v in merged.items() if v}
 
 
 def site_channel_ban_reason(o: Order, site_code: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
