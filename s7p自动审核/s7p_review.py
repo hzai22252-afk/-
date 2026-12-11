@@ -78,7 +78,7 @@ PENDING_STATUS_VALUE = "0"        # 状态下拉框里「待提现」的 value�
 FILTER_TEXT_FIELDS = ("search", "order_no", "card_number", "start_time", "end_time")
 FILTER_SELECT_FIELDS = ("payment_id", "promotion_type_id", "agent_id", "channel_id")
 FORBIDDEN_WORDS = ("拒绝", "拉黑", "封号", "重置", "导出", "删除")
-SUBMIT_ORDER = (CONFISCATE, LOCK, PASS)
+SUBMIT_ORDER = (LOCK, CONFISCATE, PASS)   # 20261212c：先批量锁定，再批量没收，最后批量通过
 
 # 表头（按文字认列，不按第几列）。required=必须有；optional=有就读
 COLUMNS = {
@@ -87,6 +87,7 @@ COLUMNS = {
     "same_device": "同设备数", "status": "状态", "remark": "备注",
 }
 OPTIONAL_COLUMNS = {"channel": "渠道"}
+TAG_COLUMNS = ("标签", "用户类型")     # 20261212c：可选，有就读，用来看是否含「网红」；没有不影响解析
 
 CLICK_WAIT_MS = 8000          # 点一下最多等 8 秒，不连点
 EXIT_STALLED = 3              # 整个浏览器真的死了、看门狗强制退出时的退出码（循环运行.bat 会自动重开）
@@ -337,8 +338,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "log_dir": "logs",
     "browser_channel": "",
     "proxy": "",
-    "page_timeout_s": 30,
-    "max_reloads_per_round": 3,
+    "page_timeout_s": 30,                 # 旧项：20261212c 起只用于「提交后等页面回来」，不再用于打开页面
+    "page_goto_timeout_ms": 15000,        # 20261212c：打开页面 / 常规页面加载最多等这么多毫秒（原来 30000）
+    "max_reloads_per_round": 3,           # 旧项：20261212c 起改看 max_reload_retries_per_round
+    "max_reload_retries_per_round": 1,    # 20261212c：一个站一圈里卡住/打开超时后，最多 F5 重来这么多次；再不行就跳过本站
+    "flaky_cooldown_fail_threshold": 3,   # 20261212c：某站连续这么多圈打开超时/打不开 -> 进入冷却（<=0 关闭冷却）
+    "flaky_cooldown_skip_rounds": 2,      # 20261212c：冷却期间跳过这么多圈，之后再试
     "timezone_offset_hours": 4,
     "stall_exit_s": 900,
     "site_stuck_s": 300,
@@ -498,6 +503,7 @@ def parse_rows(headers: Sequence[str], raw_rows: Sequence[Dict[str, Any]], payou
             return " ".join(str(cells[i]).split()) if i is not None and i < len(cells) else ""
 
         raw = {COLUMNS.get(k, OPTIONAL_COLUMNS.get(k, k)): cell(k) for k in cmap}
+        tag_idx = [i for i, h in enumerate(headers) if norm_header(h) in TAG_COLUMNS]
         out.append(Row(
             wid=str(rr["wid"]).strip(),
             uid=cell("uid"),
@@ -512,6 +518,7 @@ def parse_rows(headers: Sequence[str], raw_rows: Sequence[Dict[str, Any]], payou
             status=cell("status"),
             remark=cell("remark"),
             channel=cell("channel"),
+            tags=" ".join(" ".join(str(cells[i]).split()) for i in tag_idx if i < len(cells)),
             raw=dict(raw, cb_uid=str(rr.get("cb_uid") or ""), checked=str(bool(rr.get("checked")))),
         ))
     return out
@@ -570,6 +577,104 @@ FLASH_JS = r"""
 # ---------------------------------------------------------------------------
 # 一圈的结果
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 20261212c：对付网络抽风站（打开超时 15 秒、当圈最多 F5 重来 1 次、连续抽风自动冷却）
+# ---------------------------------------------------------------------------
+def page_goto_timeout_ms(cfg: Dict[str, Any]) -> int:
+    """打开页面 / 常规页面加载的超时（毫秒）。默认 15000；config 里写 page_goto_timeout_ms 可改。"""
+    try:
+        v = int(float(cfg.get("page_goto_timeout_ms", 15000) or 15000))
+    except (TypeError, ValueError):
+        v = 15000
+    return v if v > 0 else 15000
+
+
+def max_reload_retries(cfg: Dict[str, Any]) -> int:
+    """一个站一圈里卡住后最多 F5 重来几次。默认 1。"""
+    try:
+        v = int(cfg.get("max_reload_retries_per_round", 1))
+    except (TypeError, ValueError):
+        v = 1
+    return max(0, v)
+
+
+def submitted_any(res: "SiteResult") -> bool:
+    return any(res.done.get(k) for k in (CONFISCATE, LOCK, PASS))
+
+
+_OPEN_FAIL_WORDS = ("Timeout", "timeout", "打不开", "ERR_", "net::", "NS_ERROR")
+
+
+def is_open_failure(res: "SiteResult") -> bool:
+    """这一圈这个站是不是「页面打开/加载超时、打不开」。
+    只看打开阶段：这一圈已经提交过单的（提交后页面没回来等）不算；正常无单、登录不上、留给你都不算。"""
+    if res is None or submitted_any(res):
+        return False
+    if getattr(res, "open_failed", False):
+        return True
+    if res.finished:
+        return False
+    text = " ".join(res.errors or [])
+    if "提交" in text:
+        return False
+    return any(w in text for w in _OPEN_FAIL_WORDS)
+
+
+class FlakyCooldown:
+    """按站点记连续「打开失败」的圈数。连续 threshold 圈失败 -> 接下来跳过 skip_rounds 圈；
+    冷却完再试：打开成功 -> 清零、恢复每圈必看；仍然失败 -> 再冷却 skip_rounds 圈。"""
+
+    def __init__(self, cfg: Dict[str, Any]):
+        try:
+            self.threshold = int(cfg.get("flaky_cooldown_fail_threshold", 3))
+        except (TypeError, ValueError):
+            self.threshold = 3
+        try:
+            self.skip_rounds = int(cfg.get("flaky_cooldown_skip_rounds", 2))
+        except (TypeError, ValueError):
+            self.skip_rounds = 2
+        self.fails: Dict[str, int] = {}
+        self.cooldown: Dict[str, int] = {}     # 站 -> 还要跳过几圈
+        self.probing: set = set()              # 冷却刚结束、这一圈是「再试一次」的站
+
+    @property
+    def enabled(self) -> bool:
+        return self.threshold > 0 and self.skip_rounds > 0
+
+    def skip_this_round(self, name: str) -> Optional[str]:
+        """本圈要不要跳过这个站。要跳过就返回日志文字，并扣掉一次冷却。"""
+        if not self.enabled:
+            return None
+        left = self.cooldown.get(name, 0)
+        if left <= 0:
+            return None
+        self.cooldown[name] = left - 1
+        if left - 1 <= 0:
+            self.cooldown.pop(name, None)
+            self.probing.add(name)
+        n = self.fails.get(name, self.threshold)
+        return f"[{name}] 连续 {n} 圈打开超时，冷却跳过本圈（剩余 {left} 圈）"
+
+    def record(self, name: str, failed: bool) -> Optional[str]:
+        """记下这个站这一圈的结果。返回要打印的日志（进入冷却时），没有就 None。"""
+        if not self.enabled:
+            return None
+        was_probe = name in self.probing
+        self.probing.discard(name)
+        if not failed:
+            self.fails.pop(name, None)
+            self.cooldown.pop(name, None)
+            return f"[{name}] 冷却后重新打开成功，恢复每圈必看" if was_probe else None
+        self.fails[name] = self.fails.get(name, 0) + 1
+        if was_probe or self.fails[name] >= self.threshold:
+            self.cooldown[name] = self.skip_rounds
+            if was_probe:
+                return f"[{name}] 冷却后再打开仍然失败，再次冷却（接下来跳过 {self.skip_rounds} 圈）"
+            return f"[{name}] 连续 {self.fails[name]} 圈打开超时，进入冷却（接下来跳过 {self.skip_rounds} 圈）"
+        return None
+
+
 @dataclass
 class SiteResult:
     site: str
@@ -582,6 +687,7 @@ class SiteResult:
     finished: bool = False
     fast_used: int = 0          # 这一圈走快速刷新成功的次数
     fast_fallbacks: int = 0     # 快速刷新核对没过、退回完整流程的次数
+    open_failed: bool = False   # 20261212c：这一圈这个站因为打开/加载超时、打不开而没审完（冷却计数用）
     left_info: Dict[str, Any] = field(default_factory=dict)   # 订单id -> LO.LeftInfo（首次发现时间、已等分钟、是否超时）
 
 
@@ -733,7 +839,8 @@ class SiteReviewer:
         self.dry_run = dry_run
         self.interactive = interactive
         self.rules = rules.merge_rules(cfg.get("rules"))
-        self.timeout_ms = int(float(cfg.get("page_timeout_s", 30)) * 1000)
+        self.timeout_ms = page_goto_timeout_ms(cfg)                  # 20261212c：打开/加载 15 秒
+        self.submit_timeout_ms = int(float(cfg.get("page_timeout_s", 30)) * 1000)   # 提交后等页面回来：保持原来的 30 秒
         self.expect_confirm: Optional[str] = None
         self.res: Optional[SiteResult] = None
         self.inflight: Optional[Tuple[str, str]] = None      # 正在点的批量按钮（标签页被关时用来提醒回后台核对）
@@ -1068,7 +1175,7 @@ class SiteReviewer:
         navigated = True
         self.inflight = (spec["label"], uids)
         try:
-            with p.expect_navigation(timeout=self.timeout_ms):
+            with p.expect_navigation(timeout=self.submit_timeout_ms):
                 btn.click(timeout=CLICK_WAIT_MS)       # 只点一下，不连点
         except Exception as e:
             raise_if_fired()
@@ -1077,7 +1184,7 @@ class SiteReviewer:
             # 点击最多等 8 秒就报超时，但提交可能已经发出、页面只是慢：再耐心等页面加载完（不再点第二下）
             self.L.log(f"[{name}] 点完 8 秒还没结果（{type(e).__name__}），继续等页面加载，不再点")
             try:
-                p.wait_for_load_state("load", timeout=self.timeout_ms)
+                p.wait_for_load_state("load", timeout=self.submit_timeout_ms)
                 p.wait_for_timeout(1500)
                 navigated = bool(self.dialog_events[n_events:]) and p.evaluate("() => document.querySelectorAll('input[name=\"ids[]\"]:checked').length") == 0
             except Exception as e2:
@@ -1117,6 +1224,8 @@ class SiteReviewer:
         handled: Dict[str, str] = {}       # 订单id -> 这一圈的处理
         submitted: Dict[str, str] = {}
         reloads = 0
+        locked_wids: set = set()           # 20261212c：这一圈本站已经提交过「锁定」的单
+        lock_unconfirmed: set = set()      # 20261212c：提交过锁定、但再读时账号还没变成锁定的单（不再重复锁）
         page_no = 1
         guard = 0
         need_setup = True
@@ -1147,14 +1256,23 @@ class SiteReviewer:
                         continue
                     if k in (PASS, CONFISCATE):
                         res.errors.append(f"UID {r.uid} 已提交「{k}」，但还是待提现，请核对")
-                    elif k == LOCK and r.account_status != self.rules["locked_status_text"]:
+                    elif k == LOCK and not rules.status_is_locked(r.account_status, self.rules):
+                        # 20261212c：锁定后状态可能是「锁定 个人」这类复合状态，带「锁定」就算锁上了
                         res.errors.append(f"UID {r.uid} 已提交「锁定」，但账号状态还是「{r.account_status}」，请核对")
+                        lock_unconfirmed.add(r.wid)
                     submitted.pop(r.wid, None)
                 plan: Dict[str, List[Row]] = {k: [] for k in SUBMIT_ORDER}
                 for r in rows:
                     if r.wid in handled:
                         continue
+                    if r.wid in lock_unconfirmed:
+                        # 刚锁过但账号没变成锁定：不再重复提交锁定，留给下一圈
+                        handled[r.wid] = LOCK
+                        continue
                     d = rules.decide(r, self.cfg.get("rules"))
+                    if r.wid in locked_wids and d.action == LOCK:
+                        handled[r.wid] = LOCK
+                        continue
                     if d.action == NOT_PENDING:
                         handled[r.wid] = d.action
                         continue
@@ -1193,6 +1311,10 @@ class SiteReviewer:
                     for r in batch:
                         if r.wid in done_ids:
                             submitted[r.wid] = kind
+                            if kind == LOCK:
+                                # 20261212c：锁定成功的单不再算已处理，重新读表后若已变成锁定 -> 接着批量没收
+                                locked_wids.add(r.wid)
+                                handled.pop(r.wid, None)
                     need_setup = True      # 页面已经提交跳转，重新设置并回到这一页
             except SubmitPending:
                 self.L.log(f"[{name}] 提交后页面没回来，这个站这一圈先停，不重试（避免重复提交）")
@@ -1207,8 +1329,9 @@ class SiteReviewer:
                 self.fast_ok = False        # 出过错，这个站这一圈后面都走完整流程
                 msg = f"{type(e).__name__}: {str(e)[:160]}"
                 self.L.log(f"[{name}] 页面卡住/出错：{msg}")
-                if reloads > int(self.cfg.get("max_reloads_per_round", 3)):
-                    res.errors.append(f"多次卡住，这一圈先停：{msg}")
+                if reloads > max_reload_retries(self.cfg):
+                    res.errors.append(f"重来 {reloads - 1} 次还是不行，这一圈先停，去下一个站：{msg}")
+                    res.open_failed = not submitted_any(res)
                     break
                 res.errors.append(f"卡住后 F5 重来（第{reloads}次）：{msg}")
                 try:
@@ -1319,7 +1442,7 @@ def run(args: argparse.Namespace) -> int:
             _DEBUG["port"] = free_local_port()      # 浏览器本机调试口（只监听 127.0.0.1），只用来在某个站卡死时关掉它的标签页
             kwargs["args"] = base_args + [f"--remote-debugging-port={_DEBUG['port']}"]
             c = p.chromium.launch_persistent_context(udd, **kwargs)
-            c.set_default_timeout(int(float(cfg.get("page_timeout_s", 30)) * 1000))
+            c.set_default_timeout(page_goto_timeout_ms(cfg))
             return c
 
         try:
@@ -1339,6 +1462,7 @@ def run(args: argparse.Namespace) -> int:
         restart_every = int(cfg.get("browser_restart_every_rounds", 5) or 0)
         max_rss = float(cfg.get("browser_max_rss_mb", 3000) or 0)
         rounds_since_restart = 0
+        flaky = FlakyCooldown(cfg)              # 20261212c：连续打开超时的站自动冷却
         interval = float(args.interval if args.interval else cfg.get("loop_interval_s", 60))
         try:
             while True:
@@ -1379,6 +1503,13 @@ def run(args: argparse.Namespace) -> int:
                     if stop_requested():
                         break
                     if s["name"] in done_names:
+                        continue
+                    cool_msg = flaky.skip_this_round(s["name"])
+                    if cool_msg:
+                        # 20261212c：冷却中的抽风站，本圈不开它的页面，直接去下一个站
+                        L.log(cool_msg)
+                        done_names.append(s["name"])
+                        save_resume(done_names, f"{start:%H:%M:%S}")
                         continue
                     if s["name"] not in pages:
                         try:
@@ -1447,6 +1578,12 @@ def run(args: argparse.Namespace) -> int:
                         if rv.inflight:
                             res.errors.append(f"卡住时正在点「{rv.inflight[0]}」：{rv.inflight[1]}，可能已提交，这一圈不再重点，请回后台核对")
                         L.log(f"[{s['name']}] 卡了{stuck_min}分钟，跳过，去下一个台子（浏览器不重启，别的站的登录都保留）")
+                    # 单站超时被关掉：只有一页表都没读到（页面一直打不开）才算打开失败
+                    dl_open_fail = (deadline_hit and not submitted_any(res) and not res.finished and not res.table
+                                    and "提交" not in " ".join(res.errors))
+                    cool_note = flaky.record(s["name"], is_open_failure(res) or dl_open_fail)
+                    if cool_note:
+                        L.log(cool_note)
                     res.left_info = track_left(tracker, s["name"], res, deadline_hit, tab_dead, fatal)
                     all_res.append(res)
                     L.log("\n" + summary_text(res, dry_run))

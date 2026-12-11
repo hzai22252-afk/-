@@ -98,7 +98,7 @@ class CodeSafety(unittest.TestCase):
         self.assertEqual(set(m.ALLOWED_BATCH), {CONFISCATE, LOCK, PASS})
         self.assertEqual({v["url_suffix"] for v in m.ALLOWED_BATCH.values()},
                          {"/batch_confiscate", "/batch_locked", "/batch_pass"})
-        self.assertEqual(m.SUBMIT_ORDER, (CONFISCATE, LOCK, PASS))
+        self.assertEqual(m.SUBMIT_ORDER, (LOCK, CONFISCATE, PASS))   # 20261212c 改顺序
 
     def test_no_forbidden_targets_in_code(self):
         code = "\n".join(l for l in self.src.splitlines() if not l.strip().startswith("#"))

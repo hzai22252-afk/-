@@ -84,14 +84,17 @@ class EachRule(unittest.TestCase):
         self.assertEqual((d.action, d.rule), (LEAVE, "3"))
 
     def test_r3_before_pc(self):
-        self.assertEqual(decide(R(250, 10, 0, 0, device="PC"), {"ten_x_lock_rule": {"enabled": False}}).rule, "3")
+        # 20261212c：PC 充值正好 10 直接锁定（规则 4），不再走到第 3 条
+        self.assertEqual(decide(R(250, 10, 0, 0, device="PC"), {"ten_x_lock_rule": {"enabled": False}}).rule, "4")
+        self.assertEqual(decide(R(250, 15, 0, 0, device="PC"), {"ten_x_lock_rule": {"enabled": False}}).rule, "3")
 
     def test_r4_pc(self):
+        # 20261212c：PC 且 充值 <= 80 改为留给你；PC 且 充值 > 80 不拦，继续按正常规则
         d = decide(R(20, 80, 0, 0, device="PC"))
-        self.assertEqual((d.action, d.rule), (LOCK, "4"))                 # 正好 80 锁定
+        self.assertEqual((d.action, d.rule), (LEAVE, "4"))                # 正好 80 留给你
         d = decide(R(20, 80.01, 0, 0, device="PC-H5"))
-        self.assertEqual((d.action, d.rule), (LEAVE, "4"))
-        self.assertEqual(decide(R(20, 10, 0, 0, device="pc")).action, LOCK)
+        self.assertEqual(d.action, PASS)                                  # 80.01 老用户，加起来 20 <= 2 倍
+        self.assertEqual(decide(R(20, 10, 0, 0, device="pc")).action, LOCK)   # PC 充值正好 10 -> 锁定
 
     def test_pwa_is_not_pc(self):
         self.assertNotEqual(decide(R(20, 10, 0, 0, device="Android-PWA")).rule, "4")

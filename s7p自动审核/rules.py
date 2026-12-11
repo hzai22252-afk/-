@@ -3,7 +3,13 @@
 rules.py —— s7p 提现订单（待提现）审核规则。纯函数，不碰浏览器，方便单元测试。
 
 S = 出款金额 + 总提现 + 提现后余额（下面叫「加起来」）。从上往下，碰上第一条就按那条办：
+  网红（20261212c，最高优先级）备注 / 账号状态 / 标签 / 用户类型 任一含「网红」-> 一律不动、留给你
+     （只在「不是待提现」之后判断，排在规则 1 前面）
   1  账号状态 = 锁定                         -> 没收（不看金额，空总代也没收）
+     （20261212c：账号状态里【带】「锁定」也算已锁定，如「锁定 黑名单 个人」「锁定 个人」；
+       「未锁定」「已解锁」「非锁定」这类否定词不算。
+       没锁定但带「黑名单」的，如「启用 黑名单 个人」「黑名单」，也直接没收。
+       只要带「封号」（如「封号」「封号 黑名单」）一律不碰、留给你。都不管金额、空总代也没收）
   10倍（20261212b）启用账号、四个数都读到、总充值 > 0，
      且 S >= 总充值 x 10（含刚好 10 倍）-> 锁定（紧跟规则 1，不管金额多大、总提现是不是 0）
   2  总代 为空（没锁定）：总充值 <= 80 且 提现后余额 > 40 -> 锁定；其他 -> 不碰（只计数）
@@ -17,7 +23,10 @@ S = 出款金额 + 总提现 + 提现后余额（下面叫「加起来」）。�
   净亏放行（20261212b）200 < 本次出款 <= 20000，四个数都读到，总充值 > 0，且 S <= 总充值 x 1.3（含刚好 1.3 倍）
      -> 通过（排在所有锁定规则后面、规则 3 前面；没命中的照旧「出款 > 200 留给你」）
   3  出款金额 > 200                           -> 留给你
-  4  设备 是 PC：总充值 <= 80 锁定；> 80 留给你
+  4  设备 是 PC（20261212c 改，原来 PC <= 80 锁定、> 80 留给你）：
+     总充值 正好 10 / 20 / 30 / 50 -> 锁定（直接锁，排在出款 > 200 留给你前面）；
+     其他 总充值 <= 80（含 80，或充值读不到）-> 留给你；
+     总充值 > 80 -> 不拦，继续按后面的规则判断
   5  同设备数 >= 3                            -> 锁定
   6  总充值 <= 80 且 提现后余额 > 40          -> 锁定
      （20261212b：规则 6 移到规则 3 前面，出款 > 200 的也锁；空总代另按规则 2 同样处理）
@@ -42,13 +51,14 @@ LEAVE = "留给你"
 SKIP_BLANK_AGENT = "空总代不碰"
 NOT_PENDING = "非待提现"
 
-ACTION_KINDS = (CONFISCATE, LOCK, PASS)     # 会真的点批量按钮的三种，顺序就是提交顺序
+ACTION_KINDS = (LOCK, CONFISCATE, PASS)     # 会真的点批量按钮的三种，顺序就是提交顺序（20261212c：先锁定、再没收、最后通过）
 
 DEFAULT_RULES: Dict[str, Any] = {
     "max_payout": 200,                 # 3：出款金额 > 这个数 留给你
     "pc_device_keywords": ["PC"],      # 4：设备 一栏按 - 空格 / 拆开后，有一段等于这些词（不分大小写）就算 PC
     "mobile_device_keywords": ["Android", "iOS"],  # 设备 既不是 PC 也不是这些（认不出）-> 留给你
-    "pc_lock_max_recharge": 80,        # 4：PC 端 总充值 <= 这个数 锁定，> 留给你
+    "pc_lock_max_recharge": 80,        # 4：20261212c 起 PC 端 总充值 <= 这个数 留给你（原来是锁定）；> 这个数 不拦
+    "pc_exact_recharge_lock_amounts": [10, 20, 30, 50],  # 20261212c：PC 端 总充值 正好是这些数 -> 锁定（空列表关闭）
     "same_device_lock_min": 3,         # 5：同设备数 >= 这个数 锁定
     "low_recharge_max": 80,            # 6：总充值 <= 这个数 ...
     "low_recharge_balance_over": 40,   # 6：... 且 提现后余额 > 这个数 锁定
@@ -59,6 +69,9 @@ DEFAULT_RULES: Dict[str, Any] = {
     "old_user_multiple": 2,            # 10：老用户 S <= 充值 x 2 通过
     "locked_status_text": "锁定",       # 1：账号状态 是这个字就没收
     "normal_status_texts": ["启用"],     # 账号状态 既不是锁定、也不在这个名单里（比如 封号）-> 留给你
+    "locked_status_negations": ["未锁定", "已解锁", "非锁定"],  # 20261212c：带这些词的「锁定」不算已锁定
+    "blacklist_status_text": "黑名单",   # 20261212c：账号状态带「黑名单」且没带「封号」-> 规则 1 直接没收
+    "banned_status_text": "封号",        # 20261212c：账号状态带「封号」-> 不碰、留给你（优先于锁定/黑名单）
     "pending_status_text": "待提现",
     "recouped_lock_min_recharge": 30,   # 20261212a 2.5 / 分笔4倍：总充值 >= 这个数
     "recouped_lock_max_recharge": 200,  # 20261212a 2.5 / 分笔4倍：总充值 <= 这个数（<= 0 两条都关闭）
@@ -90,6 +103,7 @@ class Row:
     remark: str = ""
     channel: str = ""
     raw: Dict[str, str] = field(default_factory=dict)
+    tags: str = ""           # 20261212c：可选列「标签」「用户类型」的文字合在一起（没有这些列就是空）
 
 
 @dataclass
@@ -271,6 +285,54 @@ def small_recharge_lock(row: Row, R: Dict[str, Any]) -> Optional[Decision]:
     return None
 
 
+def status_is_locked(acct: str, R: Dict[str, Any]) -> bool:
+    """20261212c：账号状态带「锁定」就算已锁定（「锁定」「锁定 黑名单 个人」「锁定 个人」）；
+    先去掉「未锁定」「已解锁」「非锁定」这类否定词再判断。"""
+    s = (acct or "").strip()
+    for neg in R.get("locked_status_negations") or []:
+        if neg:
+            s = s.replace(str(neg), " ")
+    kw = str(R.get("locked_status_text") or "锁定")
+    return kw in s
+
+
+def status_confiscate_reason(acct: str, R: Dict[str, Any]) -> Optional[str]:
+    """20261212c：规则 1 扩展。带「封号」-> 不没收（返回 None，后面留给你）；
+    带「锁定」（非否定）或带「黑名单」-> 返回没收原因。"""
+    s = (acct or "").strip()
+    banned = str(R.get("banned_status_text") or "")
+    if banned and banned in s:
+        return None
+    if s == R["locked_status_text"]:
+        return "账号已锁定 -> 没收"
+    if status_is_locked(s, R):
+        return f"账号状态「{s}」带「锁定」-> 没收"
+    blk = str(R.get("blacklist_status_text") or "")
+    if blk and blk in s:
+        return f"账号状态「{s}」带「黑名单」-> 没收"
+    return None
+
+
+def pc_exact_amount(rec: Optional[Decimal], R: Dict[str, Any]) -> bool:
+    """20261212c：总充值 正好是 10 / 20 / 30 / 50（可配置）。"""
+    if rec is None:
+        return False
+    for a in R.get("pc_exact_recharge_lock_amounts") or []:
+        try:
+            if rec == Decimal(str(a)):
+                return True
+        except InvalidOperation:
+            continue
+    return False
+
+
+def pc_exact_recharge_lock(row: Row, R: Dict[str, Any]) -> Optional[Decision]:
+    """20261212c：PC 端 且 总充值 正好 10 / 20 / 30 / 50 -> 锁定。"""
+    if is_pc(row.device, R["pc_device_keywords"]) and pc_exact_amount(row.recharge, R):
+        return Decision(LOCK, "4", f"PC 端，充值正好 {fmt(row.recharge)} -> 锁定")
+    return None
+
+
 def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     R = merge_rules(cfg_rules)
     D = lambda k: Decimal(str(R[k]))     # noqa: E731
@@ -278,10 +340,16 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     if (row.status or "").strip() != R["pending_status_text"]:
         return Decision(NOT_PENDING, "0", f"状态是「{row.status}」，不是待提现，不碰")
 
+    # 网红（20261212c）：最高优先级，一律不动、留给你
+    for label, text in (("备注", row.remark), ("账号状态", row.account_status), ("标签/用户类型", getattr(row, "tags", ""))):
+        if "网红" in (text or ""):
+            return Decision(LEAVE, "0", f"{label}含「网红」-> 一律不动，留给你")
+
     acct = (row.account_status or "").strip()
-    # 1 锁定 -> 没收
-    if acct == R["locked_status_text"]:
-        return Decision(CONFISCATE, "1", "账号已锁定 -> 没收")
+    # 1 锁定 -> 没收（20261212c：带「锁定」的复合状态、带「黑名单」且没带「封号」的状态，也直接没收）
+    why = status_confiscate_reason(acct, R)
+    if why is not None:
+        return Decision(CONFISCATE, "1", why)
     # 10倍（20261212b）：紧跟规则 1，启用账号 出款+余额+总提现 >= 总充值 x 10 -> 锁定（不管金额、不管总代空不空）
     if acct in R["normal_status_texts"]:
         hit = ten_x_lock(row, R)
@@ -303,6 +371,11 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     if acct not in R["normal_status_texts"]:
         return Decision(LEAVE, "账号状态", f"账号状态是「{acct or '空'}」，没有规则管")
 
+    # 4 PC 正好 10/20/30/50（20261212c）：直接锁定，排在读数检查和出款 > 200 前面
+    hit = pc_exact_recharge_lock(row, R)
+    if hit is not None:
+        return hit
+
     need = {"出款金额": row.payout, "总充值": row.recharge, "总提现": row.withdrawn, "提现后余额": row.balance}
     missing = [k for k, v in need.items() if v is None]
     if missing:
@@ -323,8 +396,10 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     # 排在所有锁定规则后面：先把规则 4（PC 低充值）、5（同设备）会锁的挑出来锁，不放行。
     npass = net_loss_pass(row, R)
     if npass is not None:
-        if is_pc(row.device, R["pc_device_keywords"]) and rec <= D("pc_lock_max_recharge"):
-            return Decision(LOCK, "4", f"PC 端，充值 {fmt(rec)} <= {R['pc_lock_max_recharge']} -> 锁定")
+        if (is_pc(row.device, R["pc_device_keywords"]) and rec <= D("pc_lock_max_recharge")
+                and not pc_exact_amount(rec, R)):
+            # 20261212c：PC 低充值 由锁定改为留给你
+            return Decision(LEAVE, "4", f"PC 端，充值 {fmt(rec)} <= {R['pc_lock_max_recharge']} -> 留给你")
         if row.same_device is None:
             return Decision(LEAVE, "读数", "读不出数字：同设备数")
         if row.same_device >= D("same_device_lock_min"):
@@ -334,11 +409,11 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     if pay > D("max_payout"):
         return Decision(LEAVE, "3", f"出款 {fmt(pay)} 超过 {R['max_payout']}")
     # 4 PC
-    if is_pc(row.device, R["pc_device_keywords"]):
-        if rec <= D("pc_lock_max_recharge"):
-            return Decision(LOCK, "4", f"PC 端，充值 {fmt(rec)} <= {R['pc_lock_max_recharge']} -> 锁定")
-        return Decision(LEAVE, "4", f"PC 端，充值 {fmt(rec)} 超过 {R['pc_lock_max_recharge']}")
-    if not is_pc(row.device, R.get("mobile_device_keywords", [])):
+    pc = is_pc(row.device, R["pc_device_keywords"])
+    # 4 PC（20261212c）：PC 且 总充值 <= 80 -> 留给你；PC 且 总充值 > 80 -> 不拦，继续往下按正常规则判断
+    if pc and rec <= D("pc_lock_max_recharge"):
+        return Decision(LEAVE, "4", f"PC 端，充值 {fmt(rec)} <= {R['pc_lock_max_recharge']} -> 留给你")
+    if not pc and not is_pc(row.device, R.get("mobile_device_keywords", [])):
         return Decision(LEAVE, "设备", f"设备「{row.device or '空'}」认不出是手机还是 PC")
     # 5 同设备数
     if row.same_device is None:

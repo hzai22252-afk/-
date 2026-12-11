@@ -43,7 +43,7 @@ class Config(unittest.TestCase):
 
     def test_version(self):
         with open(os.path.join(HERE, "version.txt"), encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "20261212b")
+            self.assertEqual(f.read().strip(), "20261212c")
 
 
 class TenX(unittest.TestCase):

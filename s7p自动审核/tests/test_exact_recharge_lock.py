@@ -28,7 +28,7 @@ class Defaults(unittest.TestCase):
     def test_version(self):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(here, "version.txt"), encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "20261212b")
+            self.assertEqual(f.read().strip(), "20261212c")
 
 
 class ExactRechargeLock(unittest.TestCase):
