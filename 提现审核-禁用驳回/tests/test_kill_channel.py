@@ -56,7 +56,8 @@ class KillChannel(unittest.TestCase):
         self.assertEqual(len(BR.site_channel_ban_candidates([k()], "og7", "待审核", cfg)), 1)
 
     def test_ignores_amount_user_type_ratio(self):
-        for kw in (dict(amount=D(1)), dict(user_type="新用户"), dict(user_type="网红"), dict(amount=D(100000), total_withdraw=D(0)),
+        # 2026-12-12 网红最高优先级：网红即使在黑名单渠道也一律不动（见 InfluencerTopPriority）
+        for kw in (dict(amount=D(1)), dict(user_type="新用户"), dict(amount=D(100000), total_withdraw=D(0)),
                    dict(total_deposit=None), dict(agent="0")):
             self.assertEqual(len(BR.site_channel_ban_candidates([k(**kw)], "og7", "待审核", KCFG)), 1, kw)
 
@@ -144,7 +145,9 @@ if __name__ == "__main__":
 
 # ---------------------------------------------------------------- 2026-12-10：9n 渠道 26331 内置名单
 OLD_CFG = {"enabled": True, "channels": {"og7": ["23858", "15795"], "n7": ["11722"], "m7": ["7850"], "r9": ["14993"]}}
-FULL = {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",), "9n": ("26331",)}
+FULL = {"og7": ("23858", "15795", "21302", "25058", "21281"), "n7": ("11722", "8692"),
+        "m7": ("7850", "4075", "11509"), "r9": ("14993",), "87b": ("176", "9"),
+        "u9": ("6256", "688", "2038"), "td7": ("2377",), "9n": ("26331",)}   # 20261212b：8 站 18 渠道
 
 
 class Builtin9n26331(unittest.TestCase):
@@ -181,3 +184,72 @@ class Builtin9n26331(unittest.TestCase):
         b = Wiring().bot({"kill_channel_rule": OLD_CFG})
         got = b.direct_candidates([k(uid="5", channel="26331"), k(uid="6", channel="7")], B.SiteBan("9n-3hn2k"))
         self.assertEqual([(d.order.uid, d.tag) for d in got], [("5", "channel_blacklist")])
+
+
+# ---------------------------------------------------------------- 20261212b：站点+渠道黑名单扩到 8 站 18 渠道
+ALL18_20261212B = [(s_, c) for s_, cs in FULL.items() for c in cs]
+SITES_20261212B = {"og7": "og7-000000", "n7": "n7-000000", "m7": "m7-000000", "r9": "r9-000000", "87b": "87b-37636e",
+                   "u9": "u9-000000", "td7": "td7-000000", "9n": "9n-000000"}
+NEAR_MISS_20261212B = ["19", "90", "29", "09", "99", "9.0", "09 ", "1760", "17", "177", "86920", "869", "23770",
+                      "237", "20380", "6880", "62560", "40750", "115090", "213020", "250580", "212810"]
+
+
+def _hit(site, ch, cfg=OLD_CFG):
+    return BR.site_channel_ban_candidates([k(channel=ch)], site, "待审核", cfg)
+
+
+class Blacklist20261212B(unittest.TestCase):
+    def test_counts(self):
+        self.assertEqual(len(FULL), 8)
+        self.assertEqual(len(ALL18_20261212B), 18)
+        self.assertEqual(sum(len(v) for v in BR.DEFAULT_KILL_CHANNELS.values()), 18)
+
+    def test_old_user_config_gets_all_18_from_builtin(self):
+        self.assertEqual(BR.kill_channel_map(OLD_CFG), FULL)
+        self.assertEqual(BR.kill_channel_map({}), FULL)
+
+    def test_all_18_hit_regardless_of_amount_and_type(self):
+        for code, ch in ALL18_20261212B:
+            for site in (code, code.upper(), B.site_short(SITES_20261212B[code]), B.site_short(SITES_20261212B[code].upper())):
+                for extra in ({}, dict(amount=D(1)), dict(user_type="新用户")):
+                    got = BR.site_channel_ban_candidates([k(channel=ch, **extra)], site, "待审核", OLD_CFG)
+                    self.assertEqual([(g.order.uid, g.tag) for g in got], [("1729000111", "channel_blacklist")], (site, ch, extra))
+
+    def test_87b_9_exact_not_19_90_29(self):
+        for ch in ("19", "90", "29", "09", "99", "9.0", "39", "91", "9 0", "9x"):
+            self.assertEqual(_hit("87b", ch), [], ch)
+            self.assertEqual(_hit("87B", ch), [], ch)
+        for ch in ("9", " 9", "9 ", "\t9\n", "\u00a09\u3000", "176", " 176 "):
+            self.assertEqual(len(_hit("87b-37636e".split("-")[0], ch)), 1, repr(ch))
+            self.assertEqual(len(_hit("87B", ch)), 1, repr(ch))
+
+    def test_channel_on_wrong_site_or_near_miss_not_hit(self):
+        for code, ch in ALL18_20261212B:
+            for other in FULL:
+                if ch not in FULL[other]:
+                    self.assertEqual(_hit(other, ch), [], (other, ch))
+            self.assertEqual(_hit("gd7", ch), [], ch)
+        for site in FULL:
+            for ch in NEAR_MISS_20261212B:
+                if ch.strip() not in FULL[site]:
+                    self.assertEqual(_hit(site, ch), [], (site, ch))
+
+    def test_site_code_exact_not_prefix(self):
+        for site in ("u99", "td77", "87bb", "9n7", "og77", "n77", "m77", "r99", "87", "u"):
+            for ch in ("9", "176", "2377", "6256", "26331", "23858", "8692", "14993"):
+                self.assertEqual(_hit(site, ch), [], (site, ch))
+
+    def test_enabled_false_turns_all_off(self):
+        for code, ch in ALL18_20261212B:
+            self.assertEqual(_hit(code, ch, {"enabled": False}), [], (code, ch))
+
+    def test_wiring_direct_candidates_new_sites(self):
+        b = Wiring().bot({"kill_channel_rule": OLD_CFG})
+        for code, ch in (("87b", "9"), ("87b", "176"), ("u9", "688"), ("td7", "2377"), ("og7", "21281"), ("n7", "8692"), ("m7", "11509")):
+            got = b.direct_candidates([k(uid="5", channel=ch), k(uid="6", channel="19" if ch == "9" else "7")],
+                                      B.SiteBan(SITES_20261212B[code]))
+            self.assertEqual([(d.order.uid, d.tag) for d in got], [("5", "channel_blacklist")], (code, ch))
+        self.assertEqual(b.direct_candidates([k(uid="7", channel="90")], B.SiteBan("87B-37636E")), [])
+
+    def test_version_is_20261212b(self):
+        self.assertEqual(open(os.path.join(HERE, "version.txt"), encoding="utf-8").read().strip(), "20261212b")

@@ -34,8 +34,7 @@ class TestConfigFile(unittest.TestCase):
         k = cfg["kill_channel_rule"]
         self.assertIs(k["enabled"], True)
         self.assertEqual(k["reject_multiplier"], 2.0)
-        self.assertEqual(rules.kill_channel_map(k), {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",),
-                                                     "9n": ("26331",)})   # 9n 26331：2026-12-10 内置名单
+        self.assertEqual(rules.kill_channel_map(k), FULL)   # 内置名单（20261212b：8 站 18 渠道），和本地 config.json 取并集
         self.assertIn("_说明", k)
         merged = A.load_config(os.path.join(HERE, "config.json"))      # 和 example 合并后也认得
         self.assertTrue(rules.kill_channel_map(merged["kill_channel_rule"]))
@@ -50,7 +49,8 @@ class TestKillRule(unittest.TestCase):
                 self.assertEqual(d.multiplier, D("2.00"))
 
     def test_ignores_amount_user_type_ratio_assoc(self):
-        for extra in (dict(amount=D(5000)), dict(user_type="网红"), dict(user_type="?"), dict(balance_after=D(999)),
+        # 2026-12-12 网红最高优先级：网红即使在黑名单渠道也一律留（见 TestInfluencerTopPriority）
+        for extra in (dict(amount=D(5000)), dict(user_type="?"), dict(balance_after=D(999)),
                       dict(deposit_today=D(70), deposit_count=D(2)), dict(ip=D(30), device=D(9)), dict(amount=None),
                       dict(total_withdraw=D(99999)), dict(bet_today=None)):
             d = judge_row(R(channel="11722", **extra), site="n7-000000", kill_cfg=KCFG)
@@ -405,7 +405,9 @@ class TestBanGuardAndHelpers(unittest.TestCase):
 
 # ---------------------------------------------------------------- 2026-12-10：9n 渠道 26331 内置名单
 OLD_CFG = {"enabled": True, "channels": {"og7": ["23858", "15795"], "n7": ["11722"], "m7": ["7850"], "r9": ["14993"]}}
-FULL = {"og7": ("23858", "15795"), "n7": ("11722",), "m7": ("7850",), "r9": ("14993",), "9n": ("26331",)}
+FULL = {"og7": ("23858", "15795", "21302", "25058", "21281"), "n7": ("11722", "8692"),
+        "m7": ("7850", "4075", "11509"), "r9": ("14993",), "87b": ("176", "9"),
+        "u9": ("6256", "688", "2038"), "td7": ("2377",), "9n": ("26331",)}   # 20261212b：8 站 18 渠道
 
 
 class TestBuiltin9n26331(unittest.TestCase):
@@ -454,7 +456,7 @@ class TestBuiltin9n26331(unittest.TestCase):
         m = rules.kill_channel_map(cfg)
         self.assertEqual(m["9n"], ("26331", "55555"))
         self.assertEqual(m["zz7"], ("1",))
-        self.assertEqual(m["og7"], ("23858", "15795"))
+        self.assertEqual(m["og7"], ("23858", "15795", "21302", "25058", "21281"))   # 20261212b 内置名单
 
     def test_enabled_false_turns_builtin_off(self):
         for cfg in (dict(OLD_CFG, enabled=False), {"enabled": False}):
@@ -472,3 +474,140 @@ class TestBuiltin9n26331(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- 20261212b：站点+渠道黑名单扩到 8 站 18 渠道
+ALL18_20261212B = [(s_, c) for s_, cs in FULL.items() for c in cs]
+SITES_20261212B = {"og7": "og7-000000", "n7": "n7-000000", "m7": "m7-000000", "r9": "r9-000000", "87b": "87b-37636e",
+                   "u9": "u9-000000", "td7": "td7-000000", "9n": "9n-000000"}
+NEAR_MISS_20261212B = ["19", "90", "29", "09", "99", "9.0", "09 ", "1760", "17", "177", "86920", "869", "23770",
+                      "237", "20380", "6880", "62560", "40750", "115090", "213020", "250580", "212810"]
+
+
+class TestBlacklist20261212B(unittest.TestCase):
+    def test_counts(self):
+        self.assertEqual(len(FULL), 8)
+        self.assertEqual(len(ALL18_20261212B), 18)
+        self.assertEqual(sum(len(v) for v in rules.BUILTIN_KILL_CHANNELS.values()), 18)
+
+    def test_example_config_lists_all_18(self):
+        ex = json.load(open(os.path.join(HERE, "config.example.json"), encoding="utf-8"))
+        self.assertEqual({k: tuple(v) for k, v in ex["kill_channel_rule"]["channels"].items()}, FULL)
+
+    def test_old_user_config_gets_all_18_from_builtin(self):
+        # 一键升级不覆盖用户 config.json：老配置只有原来 5 个渠道，代码内置名单补齐 18 个
+        self.assertEqual(rules.kill_channel_map(OLD_CFG), FULL)
+        with tempfile.TemporaryDirectory() as tmp:
+            pth = os.path.join(tmp, "config.json")
+            with open(pth, "w", encoding="utf-8") as f:
+                json.dump({"kill_channel_rule": OLD_CFG}, f)
+            self.assertEqual(rules.kill_channel_map(A.load_config(pth).get("kill_channel_rule")), FULL)
+
+    def test_all_18_hit_ban_reject_2_regardless_of_amount_and_type(self):
+        for code, ch in ALL18_20261212B:
+            for site in (SITES_20261212B[code], code, SITES_20261212B[code].upper(), " " + code.upper() + "-000000"):
+                for extra in ({}, dict(amount=D(5000)), dict(user_type="新用户"), dict(amount=D(1))):
+                    d = judge_row(R(channel=ch, **extra), site=site, kill_cfg=OLD_CFG)
+                    self.assertEqual((d.verdict, d.code, d.action), (REJECT, rules.KILL_CODE_BAN_REJECT, rules.ACTION_BAN_REJECT),
+                                     (site, ch, extra))
+                    self.assertEqual(d.multiplier, D("2.00"))
+
+    def test_all_18_disabled_account_reject_only(self):
+        for code, ch in ALL18_20261212B:
+            d = judge_row(R(channel=ch, acct_status="禁用"), site=SITES_20261212B[code], kill_cfg=OLD_CFG)
+            self.assertEqual((d.verdict, d.code), (REJECT, rules.KILL_CODE_REJECT_DISABLED), (code, ch))
+
+    def test_87b_9_exact_not_19_90_29(self):
+        for ch in ("19", "90", "29", "09", "99", "9.0", "39", "91", "9 0", "9x"):
+            self.assertFalse(rules.is_kill_channel(R(channel=ch), "87b-37636e", OLD_CFG), ch)
+            self.assertNotEqual(judge_row(R(channel=ch), site="87b-37636e", kill_cfg=OLD_CFG).code, rules.KILL_CODE_BAN_REJECT, ch)
+        for ch in ("9", " 9", "9 ", "\t9\n", "\u00a09\u3000", 9, "176", " 176 "):
+            self.assertTrue(rules.is_kill_channel(R(channel=ch), "87b-37636e", OLD_CFG), repr(ch))
+            self.assertTrue(rules.is_kill_channel(R(channel=ch), "87B-37636E", OLD_CFG), repr(ch))
+
+    def test_channel_on_wrong_site_or_near_miss_not_hit(self):
+        for code, ch in ALL18_20261212B:
+            for other in FULL:
+                if ch not in FULL[other]:
+                    self.assertFalse(rules.is_kill_channel(R(channel=ch), SITES_20261212B[other], OLD_CFG), (other, ch))
+            self.assertFalse(rules.is_kill_channel(R(channel=ch), "gd7-000000", OLD_CFG), ch)
+        for site in SITES_20261212B.values():
+            for ch in NEAR_MISS_20261212B:
+                if ch.strip() not in FULL.get(rules.site_code(site), ()):
+                    self.assertFalse(rules.is_kill_channel(R(channel=ch), site, OLD_CFG), (site, ch))
+
+    def test_site_code_exact_not_prefix(self):
+        for site in ("u99-x", "td77-x", "87bb-x", "9n7-x", "og77-x", "n77-x", "m77-x", "r99-x", "87-x", "u-x"):
+            for ch in ("9", "176", "2377", "6256", "26331", "23858", "8692", "14993"):
+                self.assertFalse(rules.is_kill_channel(R(channel=ch), site, OLD_CFG), (site, ch))
+
+    def test_enabled_false_turns_all_off(self):
+        for code, ch in ALL18_20261212B:
+            self.assertFalse(rules.is_kill_channel(R(channel=ch), SITES_20261212B[code], {"enabled": False}), (code, ch))
+
+    def test_version_is_20261212b(self):
+        self.assertEqual(open(os.path.join(HERE, "version.txt"), encoding="utf-8").read().strip(), "20261212b")
+
+
+# ---------------------------------------------------------------- 2026-12-12 网红最高优先级：用户类型或备注含「网红」一律不动
+class TestInfluencerTopPriority(unittest.TestCase):
+    INFL = [dict(user_type="网红"), dict(user_type="老用户网红"), dict(remark="网红"), dict(remark="备注：网红号"),
+            dict(user_type="老用户", remark="网红")]
+
+    def _leave(self, d, msg=None):
+        self.assertEqual((d.verdict, d.code, d.action), (LEAVE, "LEAVE_INFLUENCER", ""), msg)
+
+    def test_is_influencer_checks_user_type_and_remark(self):
+        for kw in self.INFL:
+            self.assertTrue(rules.is_influencer(R(**kw)), kw)
+        for kw in ({}, dict(remark="自动出款开关关闭"), dict(user_type="新用户", remark="同注册IP人数达到上限")):
+            self.assertFalse(rules.is_influencer(R(**kw)), kw)
+
+    def test_influencer_in_all_18_blacklist_channels_left_untouched(self):
+        for code, ch in ALL18_20261212B:
+            site = SITES_20261212B[code]
+            for kw in self.INFL:
+                for st in ("启用", "禁用"):
+                    self._leave(judge_row(R(channel=ch, acct_status=st, **kw), site=site, kill_cfg=OLD_CFG), (code, ch, kw, st))
+                    row = R(channel=ch, acct_status=st, **kw)
+                    self.assertFalse(rules.is_ban_target(row, site, OLD_CFG), (code, ch, kw))
+                    self.assertEqual(rules.ban_kind(row, site, OLD_CFG), "")
+
+    def test_influencer_beats_tenx_split_disabled_350_netloss(self):
+        cases = [dict(total_deposit=D(10), amount=D(500)),
+                 dict(total_deposit=D(100), total_withdraw=D(50), amount=D(400)),
+                 dict(acct_status="禁用"),
+                 dict(amount=D(1000)),
+                 dict(total_deposit=D(1000), amount=D(300), balance_after=D(0), total_withdraw=D(0))]
+        for kw in self.INFL:
+            for c in cases:
+                cc = dict(c); cc.update(kw)
+                self._leave(judge_row(R(**cc), site="gd7-000000", kill_cfg=OLD_CFG), (kw, c))
+                self._leave(judge_row(R(channel="14993", **cc), site="r9-000000", ban_reject_enabled=True, kill_cfg=OLD_CFG))
+
+    def test_non_influencer_blacklist_still_ban_reject(self):
+        for code, ch in ALL18_20261212B:
+            d = judge_row(R(channel=ch, remark="自动出款开关关闭"), site=SITES_20261212B[code], kill_cfg=OLD_CFG)
+            self.assertEqual(d.code, rules.KILL_CODE_BAN_REJECT, (code, ch))
+
+    def test_remark_column_parsed_optional(self):
+        headers = ["", "UID", "账号状态", "用户类型", "提现金额", "提现后余额", "今日充值", "今日充值次数", "今日下注金额",
+                   "总充值", "总提现", "同IP数", "同设备数", "同CPF数", "状态", "备注", "平台订单号", "渠道"]
+        cells = ["", "11111111111", "启用", "老用户", "50.00", "0", "20", "1", "100", "500", "0", "1", "1", "1",
+                 "待审核", " 网红 ", "o1", "23858"]
+        cols = json.load(open(os.path.join(HERE, "config.example.json"), encoding="utf-8"))["columns"]
+        rows = A.parse_rows(headers, [cells], cols)
+        self.assertEqual(rows[0].remark, "网红")
+        self.assertTrue(rules.is_influencer(rows[0]))
+        h2 = [h for h in headers if h != "备注"]
+        c2 = cells[:15] + cells[16:]
+        rows2 = A.parse_rows(h2, [c2], cols)
+        self.assertEqual(rows2[0].remark, "")
+        self.assertFalse(rules.is_influencer(rows2[0]))
+        rows3 = A.parse_rows(headers + ["备注"], [cells + ["x"]], cols)
+        self.assertEqual(rows3[0].remark, "")
+
+    def test_docs_mention_influencer_top(self):
+        txt = open(os.path.join(HERE, "使用说明.txt"), encoding="utf-8-sig").read()
+        self.assertIn("备注", txt)
+        self.assertIn("最高优先级", txt)

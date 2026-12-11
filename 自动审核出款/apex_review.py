@@ -18,7 +18,11 @@ apex_review.py —— APEX 提现订单 待审核 半自动审单脚本（Python
     命中的单先在主列表勾上点「批量禁用」→ 弹窗核对（标题=批量禁用、用户数量=勾选 UID 数、UID 框=勾选的 UID、
     备注空、无 没收/封号/解封、唯一「确认禁用」）→ 确认 → 重新查询核对账号已禁用 → 再和其他驳回一起 批量拒绝 2.00。
     批量禁用 只许这条规则和 r9 校准用（Reviewer._click_ban_button 里核对）。
+  * 2026-12-12 网红最高优先级：用户类型 或 备注（可选列）含「网红」-> 一律不动（不通过、不驳回、不禁用），
+    排在 站点+渠道黑名单 前面；批量禁用的放行检查（is_ban_target）也不放网红。
   * 页面报错、出现 网络错误/请求失败/身份认证失败 弹窗、出现不认识的弹窗：响铃并停下，不点确定。
+  * 20261212b：站点+渠道黑名单扩到 8 站 18 渠道（写在 rules.py 的 BUILTIN_KILL_CHANNELS，和 config 取并集）：
+    og7 23858/15795/21302/25058/21281、n7 11722/8692、m7 7850/4075/11509、r9 14993、87b 176/9、u9 6256/688/2038、td7 2377、9n 26331。
   * 20261212a：10倍规则（config.json 的 ten_x_ban_rule，默认开，所有站点）：总充值/总提现/本次提现/提现后余额 都读到、总充值>0、
     本次提现+提现后余额+总提现 >= 总充值x10 -> 先批量禁用再批量拒绝 2.00（本人已禁用只驳回）；排在渠道黑名单、网红后面，分笔4倍前面。
   * 20261212a：净亏放行（config.json 的 net_loss_approve_rule，默认开，所有站点）：200 < 本次提现 <= 20000 且 总充值>0 且 本次提现+提现后余额+总提现 <= 总充值x1.3
@@ -279,9 +283,9 @@ REQUIRED_COLUMNS = (
     "deposit_today", "deposit_count", "bet_today", "total_deposit", "total_withdraw",
     "ip", "device", "cpf",
 )
-OPTIONAL_COLUMNS = ("order_no", "channel")
+OPTIONAL_COLUMNS = ("order_no", "channel", "remark")
 # config.json 里没写这些列的别名时用这里的默认值（旧的 config.json 不用改）
-DEFAULT_COLUMN_ALIASES: Dict[str, List[str]] = {"channel": ["渠道", "提现渠道", "支付渠道"]}
+DEFAULT_COLUMN_ALIASES: Dict[str, List[str]] = {"channel": ["渠道", "提现渠道", "支付渠道"], "remark": ["备注"]}
 
 
 def build_column_map(headers: Sequence[str], columns_cfg: Dict[str, Any]) -> Dict[str, int]:
@@ -294,7 +298,7 @@ def build_column_map(headers: Sequence[str], columns_cfg: Dict[str, Any]) -> Dic
         found: Optional[int] = None
         for a in aliases:
             idxs = [i for i, h in enumerate(hs) if h == norm_header(a)]
-            if len(idxs) > 1 and logical == "channel":
+            if len(idxs) > 1 and logical in ("channel", "remark"):
                 break                    # 渠道列重名：当作没找到（不让整个站因此跳过），r9 上会按「读不到」留单
             if len(idxs) > 1:
                 problems.append(f"表头「{a}」出现了 {len(idxs)} 次，分不清是哪一列")
@@ -342,6 +346,7 @@ def parse_rows(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], column
             cpf=parse_number(cell(cells, "cpf")),
             status=cell(cells, "status"),
             channel=(cell(cells, "channel") if "channel" in cmap else None),
+            remark=cell(cells, "remark"),
         ))
     return rows
 
@@ -1797,6 +1802,9 @@ class Reviewer:
         page_rows = list(zip(rows[:first_page], decisions[:first_page]))
         # 渠道黑名单 + 10倍 + 分笔4倍（2026-12-12，所有站点）：都走「先批量禁用、再批量拒绝 2.00」
         kill_ban = [r for r, d in page_rows if d.code in rules.BAN_REJECT_CODES and d.action == rules.ACTION_BAN_REJECT]
+        # 网红最高优先级（2026-12-12）：同一个 UID 只要有一单是网红（用户类型或备注含「网红」），这个 UID 这圈不禁
+        infl_uids = {r.uid for r in rows if rules.is_influencer(r)}
+        kill_ban = [r for r in kill_ban if r.uid not in infl_uids and not rules.is_influencer(r)]
         rej = [r for r, d in page_rows if d.verdict == REJECT and d.code not in rules.BAN_REJECT_CODES]
         app = [r for r, d in page_rows if d.verdict == PASS]
         # 不在第 1 页的单这圈不动：不算通过/驳回，也不算留（它们留到下一圈）
@@ -1804,6 +1812,8 @@ class Reviewer:
         res.over350 = sum(1 for r, d in page_rows if d.verdict == LEAVE and rules.over_350(r))
         # r9 渠道 14993：阶段 A 只做一次 批量禁用 弹窗校准（打开、记录、取消），单子照样留给用户
         ban_rows = [r for r, d in page_rows if d.code == "R9_CH_14993_PENDING_BAN"]
+        # 网红最高优先级（2026-12-12）：r9 14993 校准只勾选看弹窗（点了取消），网红的单也不勾
+        ban_rows = [r for r in ban_rows if not rules.is_influencer(r)]
         if ban_rows and rules.is_r9_site(site, self.cfg) and not self._ban_calib_done() and self._ban_calib_failures() < 3:
             self.ban_calibrate(page, site, ban_rows, res)
         # 渠道黑名单：先 批量禁用（按 UID 去重），禁后核对成功的号，它的单才进 批量拒绝 2.00；

@@ -72,6 +72,21 @@ def is_disabled(status: Any) -> bool:
     return DISABLED_WORD in str(status or "")
 
 
+INFLUENCER_WORD = "网红"
+
+
+def is_influencer(a: Any) -> bool:
+    """用户类型 或 备注 含「网红」：受保护账号，一律不禁（2026-12-12 用户确认，最高优先级）。"""
+    return (INFLUENCER_WORD in (getattr(a, "user_type", "") or "")
+            or INFLUENCER_WORD in (getattr(a, "remark", "") or ""))
+
+
+def split_influencer(to_ban: Sequence[str], accounts: Sequence[Account]) -> Tuple[List[str], List[str]]:
+    """从要禁的 UID 里剔除网红账号 -> (真正要禁的 UID, 因网红跳过的 UID)。"""
+    infl = {a.uid for a in accounts if a.uid and is_influencer(a)}
+    return [u for u in to_ban if u not in infl], [u for u in to_ban if u in infl]
+
+
 def fmt_dec(d: Optional[Decimal]) -> str:
     if d is None:
         return "空"
@@ -90,6 +105,8 @@ class Account:
     uid: str
     deposit_raw: str = ""
     status_raw: str = ""
+    user_type: str = ""     # 用户类型（列表有这一列才有；没有 = ""）
+    remark: str = ""        # 备注（列表有这一列才有；没有 = ""）
 
     @property
     def deposit(self) -> Optional[Decimal]:

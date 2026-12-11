@@ -359,7 +359,7 @@ class TestReportAndConfig(unittest.TestCase):
         if not os.path.exists(os.path.join(HERE, "version.txt")):
             self.skipTest("盒子版目录没有 version.txt / 使用说明.txt（只有一键升级版才有）")
         with open(os.path.join(HERE, "version.txt"), encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "20261212a")
+            self.assertEqual(f.read().strip(), "20261212b")   # 20261212b：黑名单扩到 8 站 18 渠道（20261212a 规则不变）
         with open(os.path.join(HERE, "使用说明.txt"), encoding="utf-8") as f:
             txt = f.read()
         self.assertIn("split_withdraw_ban_rule", txt)

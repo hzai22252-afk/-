@@ -8,11 +8,14 @@ rules.py —— APEX 提现订单 待审核 的判断规则（纯函数，不碰
   - dispatch-tail-new8.txt、reminder-new8.txt 里的补充说明
 
 判断顺序（先命中的说了算；以 /home/box/agent-data/workflows/apex/SKILL.md 为准，2026-12-04 增加网红）：
+  000 【2026-12-12 用户确认，绝对最高优先级】用户类型 或 备注 含「网红」 -> 一律不动（不通过、不驳回、不禁用），留给用户。
+      排在 站点+渠道黑名单 前面：哪怕命中黑名单、已禁用、10倍、分笔4倍、>=350 也一样。
   00  【2026-12-09】站点+渠道黑名单（config.json 的 kill_channel_rule，enabled=true 才生效）
-      og7 23858/15795、n7 11722、m7 7850、r9 14993、9n 26331（2026-12-10 新增）：命中就 不看金额/用户类型(含网红)/充提比，
+      og7 23858/15795/21302/25058/21281、n7 11722/8692、m7 7850/4075/11509、r9 14993、
+      87b 176/9、u9 6256/688/2038、td7 2377、9n 26331（2026-12-12 扩到 8 站 18 渠道）：命中就 不看金额/充提比（网红除外，网红一律不动），
       账号没禁用 -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；本人已禁用 -> 只驳回 2.00。
       黑名单站上读不到「渠道」列 -> 拿不准，留。渠道号去首尾空格后按字符串精确匹配；站点代码=站名横杠前一段，不分大小写。
-  0   用户类型含「网红」                 -> 留（排在所有通过/驳回规则前面，禁用也不驳）
+  0   （网红已提到最前面 000）
   0t  【2026-12-12 新增，所有站点】10 倍规则（config.json 的 ten_x_ban_rule，默认开）：
       总充值、总提现、本次提现、提现后余额 四个数都读到 且 总充值 > 0
       且 本次提现 + 提现后余额 + 总提现 >= 总充值 x 10（正好 10 倍也算）-> 不管金额/其他情况，先「批量禁用」再「批量拒绝」2.00
@@ -100,11 +103,15 @@ BAN_REJECT_CODES = (KILL_CODE_BAN_REJECT, TENX_CODE_BAN_REJECT, SPLIT_CODE_BAN_R
 # 2026-12-10 内置名单（写在代码里）：一键升级不覆盖用户自己的 config.json，所以名单写进代码，
 # 和 config.json 的 kill_channel_rule.channels 取并集，老配置的电脑升级后也能拿到 9n 26331。
 # 只在规则开着（kill_channel_rule.enabled 是 true）时生效；enabled 是 false -> 整条规则关。
+# 2026-12-12 用户扩到 8 站 18 渠道（原来的都保留）。
 BUILTIN_KILL_CHANNELS: Dict[str, Tuple[str, ...]] = {
-    "og7": ("23858", "15795"),
-    "n7": ("11722",),
-    "m7": ("7850",),
+    "og7": ("23858", "15795", "21302", "25058", "21281"),
+    "n7": ("11722", "8692"),
+    "m7": ("7850", "4075", "11509"),
     "r9": ("14993",),
+    "87b": ("176", "9"),
+    "u9": ("6256", "688", "2038"),
+    "td7": ("2377",),
     "9n": ("26331",),
 }
 
@@ -128,6 +135,7 @@ class Row:
     cpf: Optional[Decimal] = None             # 同CPF数
     status: str = ""                 # 状态（待审核）
     channel: Optional[str] = None    # 渠道（没找到渠道这一列 = None；列在但格子空 = ""）
+    remark: str = ""                 # 备注（可选列；没找到这一列 = ""，不影响运行）
 
     @property
     def key(self) -> str:
@@ -165,8 +173,9 @@ def is_disabled(row: Row) -> bool:
 
 
 def is_influencer(row: Row) -> bool:
-    """用户类型含「网红」：一律留给用户，不通过、不驳回。"""
-    return "网红" in (row.user_type or "")
+    """用户类型 或 备注 含「网红」：一律留给用户，不动（不通过、不驳回、不禁用）。
+    2026-12-12 用户确认：绝对最高优先级，排在 站点+渠道黑名单 前面。"""
+    return "网红" in (row.user_type or "") or "网红" in (getattr(row, "remark", "") or "")
 
 
 def r9_site_setting(cfg: Optional[Dict[str, Any]]) -> Tuple[str, str]:
@@ -342,12 +351,16 @@ def is_net_loss_row(row: Row, cfg: Optional[Dict[str, Any]] = None) -> bool:
 def is_ban_target(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None,
                   tenx_cfg: Optional[Dict[str, Any]] = None) -> bool:
     """这一行要走「先批量禁用、再批量拒绝」吗（渠道黑名单 / 10倍 / 分笔4倍 命中）。批量禁用的唯一放行条件之一。"""
+    if is_influencer(row):
+        return False                     # 网红一律不动（2026-12-12 最高优先级）
     return is_kill_channel(row, site, kill_cfg) or is_tenx_ban_row(row, tenx_cfg) or is_split_ban_row(row, split_cfg)
 
 
 def ban_kind(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None,
              tenx_cfg: Optional[Dict[str, Any]] = None) -> str:
-    """"kill"=渠道黑名单（优先）；"tenx"=10倍；"split"=分笔4倍；""=都不是。日志/汇报用来区分三类。"""
+    """"kill"=渠道黑名单（优先）；"tenx"=10倍；"split"=分笔4倍；""=都不是。日志/汇报用来区分三类。网红一律 ""。"""
+    if is_influencer(row):
+        return ""
     if is_kill_channel(row, site, kill_cfg):
         return "kill"
     if is_tenx_ban_row(row, tenx_cfg):
@@ -472,7 +485,12 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
     tenx_cfg : config.json 的 ten_x_ban_rule（10 倍禁用驳回）；None = 用默认（开，10 倍）。
     net_cfg : config.json 的 net_loss_approve_rule（200–20000 净亏直接通过）；None = 用默认（开，200 < 提现 <= 20000）。
     """
-    # 00. 站点+渠道黑名单：排在最前面（不看金额、用户类型(含网红)、充提比、关联数）
+    # 000. 网红（2026-12-12 用户确认）：用户类型 或 备注 含「网红」-> 一律不动（不通过、不驳回、不禁用），绝对最高优先级，
+    #      排在 站点+渠道黑名单 前面：哪怕命中黑名单、已禁用、10倍、分笔4倍、>=350，也留给用户。
+    if is_influencer(row):
+        return _leave("LEAVE_INFLUENCER", "网红，留给你")
+
+    # 00. 站点+渠道黑名单：排在网红后面（不看金额、用户类型、充提比、关联数）
     chans = kill_channels_for_site(site, kill_cfg)
     if chans:
         code = site_code(site)
@@ -486,9 +504,6 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
                             f"渠道黑名单（{code} 渠道 {ch}）：先禁用账号，再按 2.00 批量拒绝（不看金额/用户类型）",
                             ACTION_BAN_REJECT)
 
-    # 0. 网红：排在所有通过/驳回规则前面（含 >=350、禁用 2.00），一律留给用户
-    if is_influencer(row):
-        return _leave("LEAVE_INFLUENCER", "网红，留给你")
 
     # 0t. 10 倍规则（所有站点；2026-12-12）：排在 渠道黑名单、网红 后面，分笔4倍、提现>=350、净亏放行 前面
     if is_tenx_ban_row(row, tenx_cfg):

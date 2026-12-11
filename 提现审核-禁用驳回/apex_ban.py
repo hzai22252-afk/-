@@ -9,6 +9,10 @@ apex_ban.py —— APEX 同号禁用（apex-2 手册）的单独脚本：Python 
      + 总提现 >= 总充值×1.5 -> 在主列表勾上、批量禁用（BanBot.direct_candidates / direct_ban_main，规则在 ban_rules.new_user_ban_reason）。
   ②b 渠道黑名单（2026-12-09 新增）：待审核单的 站点+渠道号 命中 config.json 的 kill_channel_rule.channels
      -> 不看金额/类型/充提比，立即批量禁用，随后走 ① 的驳回流程（倍数固定 2.00）。规则在 ban_rules.site_channel_ban_candidates。
+     20261212b：名单在 ban_rules.DEFAULT_KILL_CHANNELS（和 config 取并集），扩到 8 站 18 渠道：og7 23858/15795/21302/25058/21281、n7 11722/8692、
+     m7 7850/4075/11509、r9 14993、87b 176/9、u9 6256/688/2038、td7 2377、9n 26331。
+  网红最高优先级（2026-12-12）：用户类型 或 备注（可选列）含「网红」-> 一律不动（不禁用、不驳回），留给人工；
+     渠道黑名单、新用户充提比、总代0渠道0、本人已禁用驳回、同号组禁用 全部让开（ban_rules.is_influencer）。
   ③ 同号组禁用：同IP/同设备/同CPF 任何一项 >= 3，点开那个数字看关联账号列表，
      充值金额全部一致或 最高-最低 < 50 -> 把组里启用的账号禁用（正好 50 不禁；有空值/暂无数据只记录；
      充值 = 0 的账号当不存在：不计人数、不算差值、不禁，剔除后不足 3 个整组不禁）。
@@ -247,7 +251,10 @@ def host_matches(url: str, cfg: Dict[str, Any], site: str) -> bool:
 
 MAIN_REQUIRED = ("uid", "status", "acct_status", "amount", "ip", "device", "cpf")
 MAIN_OPTIONAL = ("order_no", "user_type", "deposit_today", "deposit_count", "total_deposit", "total_withdraw",
-                 "agent", "channel")
+                 "agent", "channel", "remark")
+# 可选列的默认表头（config.json 的 columns 里没写时用；找不到也不影响运行）
+DEFAULT_OPTIONAL_ALIASES: Dict[str, List[str]] = {"remark": ["备注"], "user_type": ["用户类型"]}
+RELATED_OPTIONAL = ("user_type", "remark")
 # 「总代 0 / 渠道 0」规则要用的列
 ZERO_RULE_COLUMNS = ("total_deposit", "agent", "channel")
 KILL_CHANNEL_COLUMNS = ("channel",)
@@ -264,10 +271,14 @@ def build_column_map(headers: Sequence[str], columns_cfg: Dict[str, Any],
     problems: List[str] = []
     for logical in tuple(required) + tuple(optional):
         aliases = [a for a in (columns_cfg.get(logical) or []) if isinstance(a, str)]
+        if not aliases and logical in DEFAULT_OPTIONAL_ALIASES and logical not in required:
+            aliases = list(DEFAULT_OPTIONAL_ALIASES[logical])
         found: Optional[int] = None
         dup = False
         for a in aliases:
             idxs = [i for i, h in enumerate(hs) if h == norm_header(a)]
+            if len(idxs) > 1 and logical in ("remark",) and logical not in required:
+                break                    # 备注列重名：当作没找到，不让整个站因此跳过
             if len(idxs) > 1:
                 problems.append(f"表头「{a}」出现了 {len(idxs)} 次")
                 dup = True
@@ -316,6 +327,7 @@ def parse_orders(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], colu
             total_withdraw=BR.parse_number(cell(cells, "total_withdraw")),
             agent=cell(cells, "agent"),
             channel=cell(cells, "channel"),
+            remark=cell(cells, "remark"),
         ))
     return out
 
@@ -329,7 +341,7 @@ def missing_columns(headers: Sequence[str], columns_cfg: Dict[str, Any], logical
 
 def parse_related(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], rel_cfg: Dict[str, Any],
                   uid_infos: Optional[Sequence[Optional[Dict[str, Any]]]] = None) -> List[Account]:
-    cmap = build_column_map(headers, rel_cfg, RELATED_REQUIRED)
+    cmap = build_column_map(headers, rel_cfg, RELATED_REQUIRED, RELATED_OPTIONAL)
 
     def cell(cells: Sequence[str], name: str) -> str:
         i = cmap.get(name)
@@ -339,7 +351,8 @@ def parse_related(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], rel
     for n, (_, c) in enumerate(_data_rows(headers, raw_rows)):
         info = uid_infos[n] if uid_infos is not None and n < len(uid_infos) else None
         out.append(Account(uid=pick_full_uid(cell(c, "uid"), info), deposit_raw=cell(c, "deposit"),
-                           status_raw=cell(c, "acct_status")))
+                           status_raw=cell(c, "acct_status"), user_type=cell(c, "user_type"),
+                           remark=cell(c, "remark")))
     return out
 
 
@@ -421,6 +434,7 @@ class GroupRecord:
     probe: bool = False             # 校准时点开的（只记结构）
     zero_skipped: List[str] = field(default_factory=list)   # 要禁的里因「充值 = 0」剔除、没禁的 UID
     zero_checked: bool = False      # 禁用流程里按最新读到的充值核对过 0 充值剔除
+    influencer_skipped: List[str] = field(default_factory=list)   # 要禁的里因「网红」剔除、没禁的 UID
     ban_targets: List[str] = field(default_factory=list)    # 剔除 0 充值后真正去勾选/禁用的 UID
 
     @property
@@ -436,6 +450,7 @@ class SiteBan:
     skipped: Optional[str] = None
     rejected: List[Tuple[str, str]] = field(default_factory=list)          # 真驳回成功 (UID, 单号)
     planned_rejects: List[Tuple[str, str]] = field(default_factory=list)   # 只看模式：该驳回
+    influencer_skipped: List[str] = field(default_factory=list)   # 网红（用户类型或备注含「网红」）一律不动的 UID
     groups: List[GroupRecord] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     seen_skipped: int = 0           # 之前看过、没变的组
@@ -554,6 +569,17 @@ def format_report(round_no: int, start: datetime, end: datetime, results: Sequen
     if ban_lines:
         L.append("禁用：")
         L.extend(ban_lines)
+    infl_lines = []
+    for r in results:
+        name = site_short(r.site)
+        ids = list(getattr(r, "influencer_skipped", []) or [])
+        for g in r.groups:
+            ids.extend(u for u in getattr(g, "influencer_skipped", []) or [] if u not in ids)
+        if ids:
+            infl_lines.append(f"- {name}：{'、'.join(ids)}")
+    if infl_lines:
+        L.append("【网红一律不动】（用户类型或备注含「网红」，最高优先级，不禁用、不驳回，留给人工）：")
+        L.extend(infl_lines)
     rej = [(site_short(r.site), u, o) for r in results for (u, o) in r.rejected]
     if rej:
         L.append("驳回：")
@@ -1347,6 +1373,8 @@ class BanBot:
             return skip("勾选时单子已经不在列表里")
         if not BR.is_disabled(cur.acct_status) or self.txt["pending_status"] not in cur.status:
             return skip(f"复核不对：账号状态「{cur.acct_status}」、状态「{cur.status}」")
+        if BR.is_influencer(cur) or cur.uid in getattr(self, "_influencer_uids", set()):
+            return skip("网红（用户类型或备注含「网红」），一律不动，留给人工")
         self._row_loc(page, raw, idx).locator(self.sel["row_checkbox"]).first.click()
         got = self.checked_order_keys(page)
         if got != [o.key]:
@@ -1357,6 +1385,9 @@ class BanBot:
         if cur2 is None or not BR.is_disabled(cur2.acct_status) or self.txt["pending_status"] not in cur2.status:
             self.uncheck_all(page)
             return skip("提交前复核不对")
+        if BR.is_influencer(cur2):
+            self.uncheck_all(page)
+            return skip("网红（用户类型或备注含「网红」），一律不动，留给人工")
 
         self.check_fatal(page)
         self.click_button(page, title, self.sel.get("btn_batch_reject", ""))
@@ -1626,8 +1657,15 @@ class BanBot:
                 # 判定阶段已经把 0 充值账号当不存在剔掉了（人数/差值/to_ban 都不含它们）；这里再保险剔一次
                 targets, zs = BR.split_zero_deposit(d.to_ban, accs or [])
                 rec.zero_skipped = list(dict.fromkeys(list(d.zero_excluded) + zs))
+                targets, infl = self._drop_influencers(targets, accs or [])
+                if infl:
+                    rec.influencer_skipped = list(infl)
+                    rec.note = (rec.note + "；" if rec.note else "") + f"网红 {len(infl)} 个不禁，跳过：{'、'.join(infl)}"
+                    print(f"  [{site_short(site)}] 组 UID {o.uid}：网红 {len(infl)} 个不禁，跳过：{'、'.join(infl)}", flush=True)
                 rec.ban_targets = list(targets)
-                if self.live_ban:
+                if not targets:
+                    rec.note = (rec.note + "；" if rec.note else "") + "剔除网红后没有要禁的账号，未禁"
+                elif self.live_ban:
                     self.ban_accounts(view, site, targets, rec, res)
                 elif self.calibrate_ban and not self.calibrated_once:
                     self.ban_calibrate(view, site, targets, rec, res)
@@ -1765,12 +1803,26 @@ class BanBot:
                     f"校准：点了批量禁用看确认框，然后点了取消，没有真禁（记录 {os.path.basename(path)}）")
         print(f"  [校准] {rec.note}", flush=True)
 
+    def _drop_influencers(self, uids: Sequence[str], accs: Sequence[BR.Account]) -> Tuple[List[str], List[str]]:
+        """网红最高优先级（2026-12-12）：从要禁的 UID 里剔除网红。
+        网红 = 关联列表里这一行的 用户类型/备注 含「网红」（列表有这两列时），或这个 UID 在本站待审核列表里是网红。"""
+        known = set(getattr(self, "_influencer_uids", set()) or set())
+        for a in accs:
+            if a.uid and BR.is_influencer(a):
+                known.add(a.uid)
+        keep = [u for u in uids if u not in known]
+        drop = [u for u in uids if u in known]
+        return keep, drop
+
     def ban_accounts(self, view: RelatedView, site: str, uids: Sequence[str], rec: GroupRecord, res: SiteBan) -> None:
         if not self.live_ban:
             raise FatalStop("内部错误：禁用没开却进了禁用流程")
         page = view.page
         before = self.read_related(view)[0] or []
         uids = list(uids)
+        uids, infl_now = self._drop_influencers(uids, before)
+        if infl_now:
+            rec.influencer_skipped = list(dict.fromkeys(list(getattr(rec, "influencer_skipped", [])) + infl_now))
         zero_now: List[str] = []
         if before:
             # 按禁用前最新读到的充值再剔一次「充值 = 0」（只减不加：判定时已剔除的不会被加回来）
@@ -1912,6 +1964,9 @@ class BanBot:
                 continue
             if BR.is_disabled(cur.acct_status) or pend not in cur.status:
                 continue
+            if BR.is_influencer(cur) or cur.uid in getattr(self, "_influencer_uids", set()):
+                res.notes.append(f"UID {cur.uid} 网红（用户类型或备注含「网红」），一律不动，没勾")
+                continue
             again = self.direct_candidates([cur], SiteBan(site))        # 勾之前再按规则核对一遍
             if not any(a.tag == c.tag for a in again):
                 res.notes.append(f"UID {c.order.uid} 勾选前复核不满足规则，没勾")
@@ -2037,6 +2092,13 @@ class BanBot:
         protect = bool(self.cfg.get("protect_wanghong_and_350"))
         pend = self.txt["pending_status"]
         disabled_keys = {o.key for o in BR.reject_candidates(all_orders, pend, False)}
+        # 网红最高优先级（2026-12-12）：用户类型或备注含「网红」的号一律不动；记下这些 UID，同号组里也不禁它们
+        self._influencer_uids = BR.influencer_uids(all_orders)
+        infl_orders = [o for o in orders if BR.is_influencer(o)]
+        if infl_orders:
+            res.influencer_skipped = list(dict.fromkeys(f"{o.uid}" for o in infl_orders))
+            print(f"  [{site_short(site)}] 网红 {len(res.influencer_skipped)} 个号一律不动，留给人工："
+                  f"{'、'.join(res.influencer_skipped)}", flush=True)
 
         # 2. 先驳回 本人禁用的（单遍：只用上面读到的这一份，提交一次就往下走，不再查询核对）
         if self.live_reject:

@@ -86,6 +86,8 @@ class Account:
     uid: str
     deposit_raw: str = ""
     status_raw: str = ""
+    user_type: str = ""     # 用户类型（关联列表有这一列才有；没有 = ""）
+    remark: str = ""        # 备注（关联列表有这一列才有；没有 = ""）
 
     @property
     def deposit(self) -> Optional[Decimal]:
@@ -202,6 +204,7 @@ class Order:
     deposit_count: Optional[Decimal] = None   # 今日充值次数
     total_deposit: Optional[Decimal] = None   # 总充值
     total_withdraw: Optional[Decimal] = None  # 总提现（= 提款总额）
+    remark: str = ""                        # 备注（可选列；没找到这一列 = ""，不影响运行）
 
     @property
     def key(self) -> str:
@@ -209,13 +212,33 @@ class Order:
         return f"{self.order_no}|{self.uid}|{self.amount}"
 
 
+INFLUENCER_WORD = "网红"
+
+
+def is_influencer(o: Any) -> bool:
+    """用户类型 或 备注 含「网红」：一律不动（不禁用、不驳回），留给人工。
+    2026-12-12 用户确认：绝对最高优先级，渠道黑名单等所有禁用/驳回规则都让开。"""
+    return (INFLUENCER_WORD in (getattr(o, "user_type", "") or "")
+            or INFLUENCER_WORD in (getattr(o, "remark", "") or ""))
+
+
+def influencer_uids(orders: Iterable[Order]) -> set:
+    """这些单里是网红的 UID（同一个 UID 只要有一单是网红，这个号就受保护）。"""
+    return {o.uid for o in orders if o.uid and is_influencer(o)}
+
+
 def reject_candidates(orders: Iterable[Order], pending_text: str = "待审核",
                       protect_wanghong_and_350: bool = False) -> List[Order]:
     """本人账号是禁用、状态是待审核的单 -> 驳回。apex-2 原文不排除任何单；
-    protect_wanghong_and_350=True 时（要用户点头才开）网红和提现 ≥ 350 的不驳。"""
+    protect_wanghong_and_350=True 时（要用户点头才开）网红和提现 ≥ 350 的不驳。
+    2026-12-12：网红（用户类型或备注含「网红」）默认一律不驳，不管 protect 开关。"""
+    orders = list(orders)
+    infl = influencer_uids(orders)
     out = []
     for o in orders:
         if pending_text not in (o.status or "") or not is_disabled(o.acct_status):
+            continue
+        if is_influencer(o) or o.uid in infl:
             continue
         if protect_wanghong_and_350 and ("网红" in (o.user_type or "") or (o.amount is not None and o.amount >= 350)):
             continue
@@ -225,10 +248,13 @@ def reject_candidates(orders: Iterable[Order], pending_text: str = "待审核",
 
 def group_triggers(orders: Iterable[Order], threshold: Decimal = COUNT_THRESHOLD,
                    pending_text: str = "待审核") -> List[Tuple[Order, str, int]]:
-    """按表格顺序（新单优先），每单每个 >= 3 的列都是一组：(单, 逻辑列, 数量)。"""
+    """按表格顺序（新单优先），每单每个 >= 3 的列都是一组：(单, 逻辑列, 数量)。
+    2026-12-12：网红的单不当触发单（不去点它的同号数字）。"""
     out: List[Tuple[Order, str, int]] = []
     for o in orders:
         if pending_text not in (o.status or ""):
+            continue
+        if is_influencer(o):
             continue
         for col, _label in COUNT_COLUMNS:
             v = getattr(o, col)
@@ -264,6 +290,8 @@ def new_user_ban_reason(o: Order, amounts: Sequence[Decimal] = NEW_USER_AMOUNTS,
     """同时满足才返回理由，否则 None：
     (a) 用户类型 = 新用户；(b) 今日充值次数正好 = 2；(c) 今日充值额 和 总充值额 都在集合里；
     (d) 总提现 >= 总充值 × 1.5（总充值也在集合里，所以就是「该充值额」）。读不到的数 = 不满足。"""
+    if is_influencer(o):
+        return None                      # 网红一律不动
     ut = o.user_type or ""
     if NEW_USER_WORD not in ut:
         return None
@@ -282,10 +310,14 @@ def new_user_ban_reason(o: Order, amounts: Sequence[Decimal] = NEW_USER_AMOUNTS,
 
 def new_user_ban_candidates(orders: Iterable[Order], pending_text: str = "待审核", **kw: Any) -> List[DirectBan]:
     """待审核、本人账号还没禁用、满足规则② 的单 -> 直接禁（同一个 UID 只出一次）。"""
+    orders = list(orders)
+    infl = influencer_uids(orders)          # 网红的号一律不禁（同号别的单也一样）
     out: List[DirectBan] = []
     seen: set = set()
     for o in orders:
         if pending_text not in (o.status or "") or is_disabled(o.acct_status) or o.uid in seen:
+            continue
+        if is_influencer(o) or o.uid in infl:
             continue
         why = new_user_ban_reason(o, **kw)
         if why:
@@ -323,6 +355,8 @@ def is_displayed_zero(raw: Any) -> bool:
 
 def zero_agent_channel_ban_reason(o: Order, amounts: Sequence[Decimal] = NEW_USER_AMOUNTS) -> Optional[str]:
     """全部满足才返回理由：总充值额在集合里、总代列显示 0、渠道列显示 0。不看用户类型、充值次数、提款倍数。"""
+    if is_influencer(o):
+        return None                      # 网红一律不动
     if o.total_deposit is None or o.total_deposit not in amounts:
         return None
     if not is_displayed_zero(o.agent) or not is_displayed_zero(o.channel):
@@ -339,10 +373,14 @@ def zero_agent_channel_ban_candidates(orders: Iterable[Order], pending_text: str
     if not cfg.get("enabled", True):
         return []
     amounts = tuple(Decimal(str(x)) for x in cfg["amounts"]) if cfg.get("amounts") else NEW_USER_AMOUNTS
+    orders = list(orders)
+    infl = influencer_uids(orders)          # 网红的号一律不禁（同号别的单也一样）
     out: List[DirectBan] = []
     seen: set = set()
     for o in orders:
         if pending_text not in (o.status or "") or is_disabled(o.acct_status) or o.uid in seen:
+            continue
+        if is_influencer(o) or o.uid in infl:
             continue
         why = zero_agent_channel_ban_reason(o, amounts)
         if why:
@@ -353,11 +391,15 @@ def zero_agent_channel_ban_candidates(orders: Iterable[Order], pending_text: str
 
 # ---- 站点 + 渠道号 黑名单：立即禁用 + 驳回 2 倍（2026-12-09 用户确认，和上面两条直接禁并列）----
 CHANNEL_BLACKLIST_TAG = "channel_blacklist"
+# 2026-12-12 用户扩到 8 站 18 渠道（原来的都保留）。
 DEFAULT_KILL_CHANNELS: Dict[str, Tuple[str, ...]] = {
-    "og7": ("23858", "15795"),
-    "n7": ("11722",),
-    "m7": ("7850",),
+    "og7": ("23858", "15795", "21302", "25058", "21281"),
+    "n7": ("11722", "8692"),
+    "m7": ("7850", "4075", "11509"),
     "r9": ("14993",),
+    "87b": ("176", "9"),
+    "u9": ("6256", "688", "2038"),
+    "td7": ("2377",),
     "9n": ("26331",),      # 2026-12-10 新增
 }
 
@@ -388,6 +430,8 @@ def kill_channel_map(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Tuple[st
 
 def site_channel_ban_reason(o: Order, site_code: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """站点代码 + 渠道号 命中黑名单 -> 理由；不看金额、用户类型、充提比。"""
+    if is_influencer(o):
+        return None                      # 网红最高优先级：哪怕命中黑名单也一律不动
     code = str(site_code or "").strip().lower()
     chan = _norm_channel(o.channel)
     if not code or not chan:
@@ -404,10 +448,14 @@ def site_channel_ban_candidates(orders: Iterable[Order], site_code: str, pending
     cfg = cfg or {}
     if not cfg.get("enabled", True):
         return []
+    orders = list(orders)
+    infl = influencer_uids(orders)          # 网红的号一律不禁（同号别的单也一样）
     out: List[DirectBan] = []
     seen: set = set()
     for o in orders:
         if pending_text not in (o.status or "") or is_disabled(o.acct_status) or o.uid in seen:
+            continue
+        if is_influencer(o) or o.uid in infl:
             continue
         why = site_channel_ban_reason(o, site_code, cfg)
         if why:

@@ -11,6 +11,8 @@ apex_ban.py —— 脚本二：APEX 7x「会员管理 → IP和设备」页 同�
   * 保护：单个账号充值 >= 500（含 500）不禁，列进报表（config 里 protect_mode 可改成整组保护）。
   * 差值 > 50、或金额空/暂无数据 -> 只记录；差值 50~120 的区间组在播报里写出来，红字。
   * 差值按全组算（已禁用的也算）。播报用完整 UID（读不到完整的会注明）。
+  * 网红最高优先级（2026-12-12）：「查看用户」列表里 用户类型 或 备注（可选列）含「网红」的账号一律不禁、跳过，
+    日志和报告里写明。
   永远不点：通过、没收、封号、解封、重置、启用。其他弹窗一律取消。
 
 安全开关（config.json）：
@@ -254,6 +256,9 @@ def host_matches(url: str, cfg: Dict[str, Any], site: str) -> bool:
 
 
 RELATED_REQUIRED = ("uid", "deposit", "acct_status")
+# 网红保护用的可选列：列表里有就读，没有不影响运行
+RELATED_OPTIONAL = ("user_type", "remark")
+DEFAULT_OPTIONAL_ALIASES: Dict[str, List[str]] = {"user_type": ["用户类型"], "remark": ["备注"]}
 
 
 def build_column_map(headers: Sequence[str], columns_cfg: Dict[str, Any],
@@ -264,10 +269,14 @@ def build_column_map(headers: Sequence[str], columns_cfg: Dict[str, Any],
     problems: List[str] = []
     for logical in tuple(required) + tuple(optional):
         aliases = [a for a in (columns_cfg.get(logical) or []) if isinstance(a, str)]
+        if not aliases and logical in DEFAULT_OPTIONAL_ALIASES and logical not in required:
+            aliases = list(DEFAULT_OPTIONAL_ALIASES[logical])
         found: Optional[int] = None
         dup = False
         for a in aliases:
             idxs = [i for i, h in enumerate(hs) if h == norm_header(a)]
+            if len(idxs) > 1 and logical in RELATED_OPTIONAL and logical not in required:
+                break                    # 可选列重名：当作没找到，不让整组因此读不成
             if len(idxs) > 1:
                 problems.append(f"表头「{a}」出现了 {len(idxs)} 次")
                 dup = True
@@ -298,7 +307,7 @@ def missing_columns(headers: Sequence[str], columns_cfg: Dict[str, Any], logical
 
 def parse_related(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], rel_cfg: Dict[str, Any],
                   uid_infos: Optional[Sequence[Optional[Dict[str, Any]]]] = None) -> List[Account]:
-    cmap = build_column_map(headers, rel_cfg, RELATED_REQUIRED)
+    cmap = build_column_map(headers, rel_cfg, RELATED_REQUIRED, RELATED_OPTIONAL)
 
     def cell(cells: Sequence[str], name: str) -> str:
         i = cmap.get(name)
@@ -308,7 +317,8 @@ def parse_related(headers: Sequence[str], raw_rows: Sequence[Sequence[str]], rel
     for n, (_, c) in enumerate(_data_rows(headers, raw_rows)):
         info = uid_infos[n] if uid_infos is not None and n < len(uid_infos) else None
         out.append(Account(uid=pick_full_uid(cell(c, "uid"), info), deposit_raw=cell(c, "deposit"),
-                           status_raw=cell(c, "acct_status")))
+                           status_raw=cell(c, "acct_status"), user_type=cell(c, "user_type"),
+                           remark=cell(c, "remark")))
     return out
 
 
@@ -444,6 +454,7 @@ class GroupRecord:
     zero_skipped: List[str] = field(default_factory=list)   # 要禁的里因「充值 = 0」剔除、没禁的 UID
     zero_checked: bool = False      # 禁用流程里按最新读到的充值核对过 0 充值剔除
     ban_targets: List[str] = field(default_factory=list)    # 剔除 0 充值后真正去勾选/禁用的 UID
+    influencer_skipped: List[str] = field(default_factory=list)   # 要禁的里因「网红」剔除、没禁的 UID
 
     @property
     def trigger_uid(self) -> str:   # 给校准日志用：这一组的 IP/设备/手机号/CPF
@@ -457,7 +468,8 @@ class GroupRecord:
     def would_ban(self) -> int:
         if not (self.decision and self.decision.action == BR.BAN):
             return 0
-        return len(self.ban_targets) if self.zero_checked or self.zero_skipped else len(self.decision.to_ban)
+        return (len(self.ban_targets) if self.zero_checked or self.zero_skipped or self.influencer_skipped
+                else len(self.decision.to_ban))
 
 
 @dataclass
@@ -543,6 +555,8 @@ def format_report(round_no: int, start: datetime, end: datetime, results: Sequen
                     tail += f"，{_zero_text(d)}后剩 {d.nonzero_count} 个充过值的，按这 {d.nonzero_count} 个判定"
                 ban_lines.append(f"- {head}{tag}：全组充值 {_amounts_text(d)}，差值 {BR.fmt_dec(d.diff)}，{tail}；UID {'、'.join(d.to_ban)}"
                                  + (f"；{g.note}" if g.note else ""))
+            if g.influencer_skipped:
+                odd.append(f"{head}{tag}：网红 {len(g.influencer_skipped)} 个不禁，跳过：{'、'.join(g.influencer_skipped)}")
             if d.protected:
                 for u, a in d.protected:
                     prot_lines.append(f"{RED_MARK}- {head}{tag}：UID {u} 充值 {BR.fmt_dec(a)} ≥ {BR.fmt_dec(pmin)}，保护没禁")
@@ -1630,8 +1644,17 @@ class BanBot:
                 # 判定阶段已经把 0 充值账号当不存在剔掉了（人数/差值/to_ban 都不含它们）；这里再保险剔一次
                 targets, zs = BR.split_zero_deposit(d.to_ban, accs or [])
                 rec.zero_skipped = list(dict.fromkeys(list(d.zero_excluded) + zs))
+                # 网红最高优先级（2026-12-12）：用户类型或备注含「网红」的账号一律不禁
+                targets, infl = BR.split_influencer(targets, accs or [])
+                if infl:
+                    rec.influencer_skipped = list(infl)
+                    rec.note = (rec.note + "；" if rec.note else "") + f"网红 {len(infl)} 个不禁，跳过：{'、'.join(infl)}"
+                    print(f"  [{site_short(site)}] {BR.tab_label(tab)}「{row.key}」：网红 {len(infl)} 个不禁，跳过：{'、'.join(infl)}",
+                          flush=True)
                 rec.ban_targets = list(targets)
-                if self.live_ban:
+                if not targets:
+                    rec.note = (rec.note + "；" if rec.note else "") + "剔除网红后没有要禁的账号，未禁"
+                elif self.live_ban:
                     self.ban_accounts(view, site, targets, rec, res)
                 elif self.calibrate_ban and not self.calibrated_once:
                     self.ban_calibrate(view, site, targets, rec, res)
@@ -1835,6 +1858,10 @@ class BanBot:
         rec.en_before = sum(1 for a in before if not a.disabled)
         rec.dis_before = sum(1 for a in before if a.disabled)
         uids = list(uids)
+        # 网红最高优先级（2026-12-12）：禁用前按最新读到的列表再剔一次网红
+        uids, infl_now = BR.split_influencer(uids, before)
+        if infl_now:
+            rec.influencer_skipped = list(dict.fromkeys(list(rec.influencer_skipped) + infl_now))
         zero_now: List[str] = []
         if before:
             # 按禁用前最新读到的充值再剔一次「充值 = 0」（只减不加：判定时已剔除的不会被加回来）

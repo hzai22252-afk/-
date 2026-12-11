@@ -86,7 +86,8 @@ class Orders(unittest.TestCase):
                O(uid="2", status="待审核", acct_status="启用"),
                O(uid="3", status="已拒绝", acct_status="禁用"),
                O(uid="4", status="待审核", acct_status="禁用", user_type="网红", amount=D(500))]
-        self.assertEqual([o.uid for o in BR.reject_candidates(os_)], ["1", "4"])   # apex-2 原文：一律驳回
+        # 2026-12-12 网红最高优先级：网红（用户类型或备注含「网红」）默认一律不驳
+        self.assertEqual([o.uid for o in BR.reject_candidates(os_)], ["1"])
         self.assertEqual([o.uid for o in BR.reject_candidates(os_, protect_wanghong_and_350=True)], ["1"])
 
     def test_triggers_each_column_ge_3(self):
