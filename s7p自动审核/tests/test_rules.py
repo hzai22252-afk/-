@@ -28,6 +28,10 @@ class RealRows(unittest.TestCase):
 
     def test_8996251_lock(self):
         d = decide(R(29, 50, 123, 55.97))
+        # 20261212a 前是规则 6；现在分笔提款总计 207.97 >= 50x4=200，先按「分笔4倍」锁定（结果一样是锁定）
+        self.assertEqual((d.action, d.rule), (LOCK, "分笔4倍"))
+        # 关掉新规则后，仍按原来的规则 6 锁定
+        d = decide(R(29, 50, 123, 55.97), {"recouped_lock_max_recharge": 0})
         self.assertEqual((d.action, d.rule), (LOCK, "6"))
 
     def test_9147835_leave(self):
@@ -60,7 +64,10 @@ class EachRule(unittest.TestCase):
     def test_r2_blank_agent_low_recharge_high_balance_lock(self):
         for row in (R(160, 50, 150, 187.53, agent=""), R(20, 45, 0, 79.8, agent=""), R(500, 80, 0, 40.01, agent=" ")):
             d = decide(row)
-            self.assertEqual((d.action, d.rule), (LOCK, "2"))
+            self.assertEqual(d.action, LOCK)
+            self.assertIn(d.rule, ("2", "2.5"))   # 20261212a：R(160, 50, 150, 187.53) 也命中 2.5，结果一样是锁定
+        d = decide(R(160, 50, 150, 187.53, agent=""), {"recouped_lock_max_recharge": 0})
+        self.assertEqual((d.action, d.rule), (LOCK, "2"))   # 关掉新规则后仍是原来的规则 2
 
     def test_not_pending_untouched(self):
         self.assertEqual(decide(R(20, 100, 0, 0, status="出款中")).action, NOT_PENDING)
@@ -107,8 +114,15 @@ class EachRule(unittest.TestCase):
     def test_r8_new_user_4x(self):
         self.assertEqual(decide(R(30, 10, 10, 0)).action, PASS)           # 正好 40 = 4 倍
         self.assertEqual(decide(R(30, 10, 10, 0.01)).action, LEAVE)
-        self.assertEqual(decide(R(100, 40, 60, 0)).action, PASS)          # 充值正好 40 算新用户，160 = 4 倍
-        self.assertEqual(decide(R(100, 40, 60, 0.01)).rule, "8")
+        # 20261212a：充 40 在 30~200 内、已提 60 已回本、出款 100 >= 40x2.5=100 -> 锁定（原来是通过 / 规则 8 留给你）
+        self.assertEqual((decide(R(100, 40, 60, 0)).action, decide(R(100, 40, 60, 0)).rule), (LOCK, "2.5"))
+        self.assertEqual(decide(R(100, 40, 60, 0.01)).rule, "2.5")
+        # 关掉新规则后，规则 8 原样不变
+        off = {"recouped_lock_max_recharge": 0}
+        self.assertEqual(decide(R(100, 40, 60, 0), off).action, PASS)      # 充值正好 40 算新用户，160 = 4 倍
+        self.assertEqual(decide(R(100, 40, 60, 0.01), off).rule, "8")
+        # 充值 < 30 的新用户不受新规则影响
+        self.assertEqual(decide(R(30, 10, 10, 0)).rule, "8")
 
     def test_r9_first_payout_1_5x(self):
         self.assertEqual(decide(R(100, 100, 50, 0, remark="用户首次出款")).action, PASS)      # 150 = 1.5 倍

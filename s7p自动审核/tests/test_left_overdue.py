@@ -438,7 +438,7 @@ class SasiWiring(unittest.TestCase):
         self.assertLess(src.index('L.log("\\n" + round_total_text(all_res, dry_run))'), src.index("overdue_text(all_res, overdue_min)"))
 
     def test_version(self):
-        self.assertEqual(read_text(os.path.join(HERE, "version.txt")).strip(), "20261211d")
+        self.assertEqual(read_text(os.path.join(HERE, "version.txt")).strip(), "20261212a")
 
 
 if __name__ == "__main__":

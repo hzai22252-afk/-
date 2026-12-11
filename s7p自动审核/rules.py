@@ -5,6 +5,11 @@ rules.py —— s7p 提现订单（待提现）审核规则。纯函数，不碰
 S = 出款金额 + 总提现 + 提现后余额（下面叫「加起来」）。从上往下，碰上第一条就按那条办：
   1  账号状态 = 锁定                         -> 没收（不看金额，空总代也没收）
   2  总代 为空（没锁定）：总充值 <= 80 且 提现后余额 > 40 -> 锁定；其他 -> 不碰（只计数）
+     （20261212a：空总代如果是启用账号，先看下面的 2.5 / 分笔4倍，命中也锁定）
+  2.5（20261212a）30 <= 总充值 <= 200、已回本（总提现 >= 总充值），
+     且 本次出款 >= 总充值 x 2.5 或 提现后余额 >= 总充值 x 2.5 -> 锁定（排在规则 3 前面）
+  分笔4倍（20261212a）30 <= 总充值 <= 200、分笔提款（总提现 > 0），
+     且 S >= 总充值 x 4 -> 锁定（排在规则 3 前面）
   3  出款金额 > 200                           -> 留给你
   4  设备 是 PC：总充值 <= 80 锁定；> 80 留给你
   5  同设备数 >= 3                            -> 锁定
@@ -48,6 +53,10 @@ DEFAULT_RULES: Dict[str, Any] = {
     "locked_status_text": "锁定",       # 1：账号状态 是这个字就没收
     "normal_status_texts": ["启用"],     # 账号状态 既不是锁定、也不在这个名单里（比如 封号）-> 留给你
     "pending_status_text": "待提现",
+    "recouped_lock_min_recharge": 30,   # 20261212a 2.5 / 分笔4倍：总充值 >= 这个数
+    "recouped_lock_max_recharge": 200,  # 20261212a 2.5 / 分笔4倍：总充值 <= 这个数（<= 0 两条都关闭）
+    "recouped_lock_multiple": 2.5,      # 20261212a 2.5：本次出款 或 提现后余额 >= 总充值 x 这个倍数 锁定（<= 0 关闭）
+    "split_withdraw_lock_multiple": 4,  # 20261212a 分笔4倍：总提现 > 0 且 S >= 总充值 x 这个倍数 锁定（<= 0 关闭）
 }
 
 
@@ -114,6 +123,47 @@ def fmt(d: Optional[Decimal]) -> str:
     return s
 
 
+def _num(R: Dict[str, Any], k: str) -> Optional[Decimal]:
+    try:
+        return Decimal(str(R.get(k)))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def small_recharge_lock(row: Row, R: Dict[str, Any]) -> Optional[Decision]:
+    """20261212a：总充值 30~200 的小额「已回本高倍出款/高余额」和「分笔提款总计 >= 4 倍」-> 锁定。
+    没命中返回 None。数字不全也不命中。"""
+    rec, wd, pay, bal = row.recharge, row.withdrawn, row.payout, row.balance
+    if rec is None or wd is None or pay is None or bal is None:
+        return None
+    lo = _num(R, "recouped_lock_min_recharge")
+    hi = _num(R, "recouped_lock_max_recharge")
+    if lo is None or hi is None or hi <= 0:
+        return None
+    if not (lo <= rec <= hi):
+        return None
+    mult = _num(R, "recouped_lock_multiple")
+    if mult is not None and mult > 0 and wd >= rec:
+        lim = rec * mult
+        hits = []
+        if pay >= lim:
+            hits.append(f"本次出款 {fmt(pay)}")
+        if bal >= lim:
+            hits.append(f"提现后余额 {fmt(bal)}")
+        if hits:
+            return Decision(LOCK, "2.5", f"充值 {fmt(rec)}（{fmt(lo)}~{fmt(hi)}），已提 {fmt(wd)} >= 充值已回本，"
+                                        f"{'、'.join(hits)} >= 充值x{fmt(mult)}={fmt(lim)} -> 锁定")
+    smult = _num(R, "split_withdraw_lock_multiple")
+    if smult is not None and smult > 0 and wd > 0:
+        s = wd + pay + bal
+        slim = rec * smult
+        if s >= slim:
+            return Decision(LOCK, "分笔4倍", f"充值 {fmt(rec)}（{fmt(lo)}~{fmt(hi)}），分笔提款（已提 {fmt(wd)} > 0），"
+                                           f"总计 {fmt(s)}（已提 {fmt(wd)} + 出款 {fmt(pay)} + 余额 {fmt(bal)}）"
+                                           f">= 充值x{fmt(smult)}={fmt(slim)} -> 锁定")
+    return None
+
+
 def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     R = merge_rules(cfg_rules)
     D = lambda k: Decimal(str(R[k]))     # noqa: E731
@@ -127,6 +177,11 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
         return Decision(CONFISCATE, "1", "账号已锁定 -> 没收")
     # 2 空总代：总充值 <= 80 且 余额 > 40 -> 锁定（2026-12-10 用户加）；其他 -> 不碰
     if not (row.agent or "").strip():
+        # 20261212a：空总代的启用账号，命中 2.5 / 分笔4倍 也锁定
+        if acct in R["normal_status_texts"]:
+            hit = small_recharge_lock(row, R)
+            if hit is not None:
+                return Decision(LOCK, hit.rule, "空总代，" + hit.reason)
         if (acct in R["normal_status_texts"] and row.recharge is not None and row.balance is not None
                 and row.recharge <= D("low_recharge_max") and row.balance > D("low_recharge_balance_over")):
             return Decision(LOCK, "2", f"空总代，充值 {fmt(row.recharge)} <= {R['low_recharge_max']} 且余额 {fmt(row.balance)} > {R['low_recharge_balance_over']} -> 锁定")
@@ -141,6 +196,11 @@ def decide(row: Row, cfg_rules: Optional[Dict[str, Any]] = None) -> Decision:
     pay, rec, wd, bal = row.payout, row.recharge, row.withdrawn, row.balance
     s = pay + wd + bal
     s_txt = f"加起来 {fmt(s)}"
+
+    # 20261212a 2.5 已回本高倍 / 分笔4倍（在规则 3 前面）
+    hit = small_recharge_lock(row, R)
+    if hit is not None:
+        return hit
 
     # 3 出款 > 200
     if pay > D("max_payout"):
