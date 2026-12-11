@@ -2216,6 +2216,8 @@ NO_TABLE_TEXT = "没有看到提现订单表格"
 NO_TABLE_STREAK_LIMIT = 5          # 连续这么多个站都「没有看到提现订单表格」→ 当作浏览器坏了/掉登录，重开一次
 RELAUNCH_ATTEMPTS = 3              # 重新打开浏览器最多试几次
 RELAUNCH_RETRY_WAIT_S = 3.0
+RESTART_DEFAULT_EVERY_ROUNDS = 5   # 圈间自动重启浏览器：默认每审完 5 圈重启一次（config 里 browser_restart_every_rounds，0=关闭）
+RESTART_SETTLE_S = 1.5             # 关掉旧浏览器后等一下，让它的进程和资料夹锁释放干净再重开
 
 
 def is_closed_error(e: BaseException) -> bool:
@@ -2307,6 +2309,26 @@ def remove_stale_profile_locks(udd: str) -> List[str]:
     return removed
 
 
+def restart_every_rounds(cfg: Dict[str, Any]) -> int:
+    """config 里 browser_restart_every_rounds：每审完几圈在圈与圈之间重启一次浏览器释放内存。
+    没写 = 默认 5；写 0（或负数）= 关闭；写得看不懂 = 按默认 5。"""
+    v = cfg.get("browser_restart_every_rounds", RESTART_DEFAULT_EVERY_ROUNDS)
+    if v is None or isinstance(v, bool):
+        return RESTART_DEFAULT_EVERY_ROUNDS
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return RESTART_DEFAULT_EVERY_ROUNDS
+    return max(0, n)
+
+
+def need_scheduled_restart(rounds_since_restart: int, every_rounds: int, will_continue: bool, stop_now: bool = False) -> bool:
+    """这一圈全部审完之后，要不要在下一圈开始前重启浏览器：
+    设置了圈数（>0）、已经连续审满这么多圈、而且还要继续下一圈、没收到停止信号，才重启。"""
+    return bool(every_rounds and every_rounds > 0 and rounds_since_restart >= every_rounds
+                and will_continue and not stop_now)
+
+
 class BrowserKeeper:
     """记住怎么开浏览器；浏览器被关掉时用同样的设置、同一个资料夹重新打开。"""
 
@@ -2316,6 +2338,7 @@ class BrowserKeeper:
         self.sites = list(sites)
         self.bot = bot
         self.relaunches = 0
+        self.restarts = 0                # 圈间定时重启过几次
 
     def launch(self) -> Any:
         kwargs: Dict[str, Any] = dict(headless=False, no_viewport=True, args=["--start-maximized"])
@@ -2378,6 +2401,48 @@ class BrowserKeeper:
         return False
 
 
+    def scheduled_restart(self, round_no: int) -> bool:
+        """圈间定时重启：一整圈全部审完、下一圈还没开始时，关掉旧浏览器再用同一个 browser-profile 重新打开。
+        登录保存在 browser-profile 里，不会掉；旧浏览器的内存整个释放。
+        关旧浏览器出错只记一句、继续；重开失败不退出，浏览器标记成已关，下一圈开头会走「浏览器被关掉」的自动重开。"""
+        bot = self.bot
+        old = bot.ctx if bot is not None else None
+        udd = os.path.join(HERE, self.cfg["user_data_dir"])
+        print(f"已完成第 {round_no} 圈，按设置自动重启浏览器释放内存...", flush=True)
+        if bot is not None:
+            bot.pages.clear()
+            bot.visited.clear()
+        try:
+            if old is not None:
+                old.close()
+        except Exception as e:
+            print(f"  关闭旧浏览器时出错（已忽略，继续重开）：{type(e).__name__}: {str(e)[:100]}", flush=True)
+        time.sleep(RESTART_SETTLE_S)
+        last_err: Optional[BaseException] = None
+        for attempt in range(RELAUNCH_ATTEMPTS):
+            try:
+                ctx = self.launch()
+            except Exception as e:
+                last_err = e
+                removed = remove_stale_profile_locks(udd)
+                if removed:
+                    print(f"  清掉了没人用的旧锁：{'、'.join(removed)}", flush=True)
+                if attempt + 1 < RELAUNCH_ATTEMPTS:
+                    time.sleep(RELAUNCH_RETRY_WAIT_S)
+                continue
+            show_browser_windows(ctx)
+            if bot is not None:
+                bot.ctx = ctx
+                bot.pages.clear()
+                bot.visited.clear()
+            self.restarts += 1
+            print("浏览器重启完成，继续下一圈。", flush=True)
+            return True
+        print(f"浏览器重启失败（试了 {RELAUNCH_ATTEMPTS} 次）：{type(last_err).__name__}: {str(last_err)[:120]}。"
+              f"下一圈开头会按「浏览器被关掉」再自动重开。", flush=True)
+        return False
+
+
 class NoTableWatch:
     """连续多个站都「没有看到提现订单表格」的保险：到 5 个就重开一次浏览器；重开后还是看不到就提示可能掉登录。"""
 
@@ -2434,6 +2499,9 @@ def run(args: argparse.Namespace) -> int:
         keeper.bot = bot
         watch = NoTableWatch()
         rounds_done = 0
+        restart_every = restart_every_rounds(cfg)
+        rounds_since_restart = 0
+        seen_relaunches = 0
         try:
             while True:
                 now = datetime.now(tz)
@@ -2504,6 +2572,17 @@ def run(args: argparse.Namespace) -> int:
                         return 0
                     ask("按回车退出（会关闭浏览器）：")
                     return 0
+                if keeper.relaunches != seen_relaunches:     # 这一圈里浏览器因为被关已经重开过：内存已清，重新数
+                    seen_relaunches = keeper.relaunches
+                    rounds_since_restart = 0
+                else:
+                    rounds_since_restart += 1
+                if need_scheduled_restart(rounds_since_restart, restart_every, will_continue, stop_requested()):
+                    if keeper.scheduled_restart(round_no):
+                        rounds_since_restart = 0
+                    else:
+                        rounds_since_restart = restart_every - 1     # 没重开成功：下一圈结束再试
+                    seen_relaunches = keeper.relaunches
                 time.sleep(max(0, float(cfg.get("round_delay_s", 5))))
         except KeyboardInterrupt:
             print("\n手动停止。")
