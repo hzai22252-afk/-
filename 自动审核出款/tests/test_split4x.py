@@ -63,7 +63,7 @@ class TestSplitRuleJudge(unittest.TestCase):
             self.assertEqual(d.action, "")
 
     def test_total_withdraw_zero_never_triggers(self):
-        row = R(total_withdraw=D(0), amount=D(100), balance_after=D(900))      # 单笔首次提款，总计 1000 = 10 倍
+        row = R(total_withdraw=D(0), amount=D(100), balance_after=D(300))      # 单笔首次提款，总计 400 = 4 倍
         self.assertFalse(rules.is_split_ban_row(row))
         d = judge_row(row, site="x")
         self.assertNotEqual(d.code, rules.SPLIT_CODE_BAN_REJECT)

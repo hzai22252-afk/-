@@ -81,7 +81,7 @@ class TestOrder(unittest.TestCase):
     def test_amount_350(self):
         self.assertEqual(judge_row(R(amount=350)).verdict, LEAVE)
         self.assertEqual(judge_row(R(amount=349.99)).verdict, PASS)
-        self.assertEqual(judge_row(R(amount=1000, ip=20)).code, "LEAVE_AMOUNT_350")  # 先于硬驳回
+        self.assertEqual(judge_row(R(amount=1000, ip=20, total_deposit=1000000)).code, "LEAVE_AMOUNT_350")  # 先于硬驳回（总充值大，不触发10倍；同IP不干净，净亏放行也不放）
 
     def test_balance_over_60(self):
         self.assertEqual(judge_row(R(balance_after=60.01)).code, "LEAVE_BALANCE_60")

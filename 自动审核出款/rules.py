@@ -13,6 +13,10 @@ rules.py —— APEX 提现订单 待审核 的判断规则（纯函数，不碰
       账号没禁用 -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；本人已禁用 -> 只驳回 2.00。
       黑名单站上读不到「渠道」列 -> 拿不准，留。渠道号去首尾空格后按字符串精确匹配；站点代码=站名横杠前一段，不分大小写。
   0   用户类型含「网红」                 -> 留（排在所有通过/驳回规则前面，禁用也不驳）
+  0t  【2026-12-12 新增，所有站点】10 倍规则（config.json 的 ten_x_ban_rule，默认开）：
+      总充值、总提现、本次提现、提现后余额 四个数都读到 且 总充值 > 0
+      且 本次提现 + 提现后余额 + 总提现 >= 总充值 x 10（正好 10 倍也算）-> 不管金额/其他情况，先「批量禁用」再「批量拒绝」2.00
+      （action=ban_reject）；本人已禁用 -> 只驳回 2.00。排在 渠道黑名单、网红 后面，分笔4倍、提现>=350、净亏放行 前面。
   0a  【2026-12-12 新增，所有站点】分笔提款 4 倍（config.json 的 split_withdraw_ban_rule，默认开）：
       30 <= 总充值 <= 200 且 总提现 > 0（之前已经提过款，单笔首次提款不触发）
       且 总提现 + 本次提现 + 提现后余额 >= 总充值 x 4  -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；
@@ -21,6 +25,12 @@ rules.py —— APEX 提现订单 待审核 的判断规则（纯函数，不碰
       2026-12-04 新规则。第 1 阶段（现在）：规则函数写好了，但实盘一律关着
       （ban_reject_enabled=False）-> 留，原因「r9 渠道 14993 待禁用（脚本还没校准）」。
       r9 上读不到渠道列 -> 拿不准，留。没收/封号永远不点；禁用确认框只允许这条规则用（第 2 阶段才做）。
+  0n  【2026-12-12 新增，所有站点】净亏放行（config.json 的 net_loss_approve_rule，默认开）：
+      总充值、总提现、本次提现、提现后余额 四个数都读到 且 200 < 本次提现 <= 20000
+      且 总充值 > 0 且 本次提现 + 提现后余额 + 总提现 <= 总充值 x 1.3（max_multiple，含刚好 1.3 倍）-> 直接批量通过（不受 >=350 留单、余额>60 留单限制）。
+      排在 渠道黑名单/网红/10倍/分笔4倍/r9 14993 后面，提现>=350 前面。保守护栏（命中任何一个就不放行，照原规则往下走）：
+      账号已禁用（接着走「禁用 -> 驳回」）、扣住组、同IP/同设备/同CPF 读不到或不干净（要 同IP<=3 且 同设备<=2 且 同CPF<=2）、
+      今日充值读不到、今日充值 70/110 且次数 2 或次数读不到。
   1   提现金额 >= 350                    -> 留（排在禁用前面）
   2   今日充值 正好 70 或 110 且 今日充值次数 正好 2 -> 留（排在禁用前面；
       总充 70/110 单独不再留；次数读不到：仅当今日充值正好 70/110 才留并说明，其他照常审）
@@ -78,7 +88,14 @@ KILL_CODE_UNREADABLE = "KILL_CHANNEL_UNREADABLE"          # 黑名单站读不�
 SPLIT_CODE_BAN_REJECT = "SPLIT4X_BAN_REJECT"                # 账号没禁用：先禁用，再驳回 2.00
 SPLIT_CODE_REJECT_DISABLED = "SPLIT4X_REJECT_DISABLED"      # 本人已禁用：只驳回 2.00
 SPLIT_DEFAULTS: Dict[str, Any] = {"enabled": True, "min_recharge": 30, "max_recharge": 200, "multiple": 4}
-BAN_REJECT_CODES = (KILL_CODE_BAN_REJECT, SPLIT_CODE_BAN_REJECT)   # 这两类都走「先批量禁用、再批量拒绝 2.00」
+# 2026-12-12 10 倍规则（所有站点）：本次提现+提现后余额+总提现 >= 总充值x10 -> 禁用 + 驳回 2.00
+TENX_CODE_BAN_REJECT = "TENX_BAN_REJECT"                    # 账号没禁用：先禁用，再驳回 2.00
+TENX_CODE_REJECT_DISABLED = "TENX_REJECT_DISABLED"          # 本人已禁用：只驳回 2.00
+TENX_DEFAULTS: Dict[str, Any] = {"enabled": True, "multiple": 10}
+# 2026-12-12 净亏放行（所有站点）：200 < 本次提现 <= 20000 且 总充值>0 且 本次提现+提现后余额+总提现 <= 总充值x1.3 -> 直接通过
+NET_CODE_APPROVE = "NET_LOSS_APPROVE"
+NET_DEFAULTS: Dict[str, Any] = {"enabled": True, "min_amount": 200, "max_amount": 20000, "max_multiple": "1.3"}
+BAN_REJECT_CODES = (KILL_CODE_BAN_REJECT, TENX_CODE_BAN_REJECT, SPLIT_CODE_BAN_REJECT)   # 这三类都走「先批量禁用、再批量拒绝 2.00」
 
 # 2026-12-10 内置名单（写在代码里）：一键升级不覆盖用户自己的 config.json，所以名单写进代码，
 # 和 config.json 的 kill_channel_rule.channels 取并集，老配置的电脑升级后也能拿到 9n 26331。
@@ -123,7 +140,7 @@ class Decision:
     verdict: str          # PASS / REJECT / LEAVE
     code: str             # 机器可读的原因代码（测试和统计用）
     reason: str           # 给人看的中文原因
-    action: str = ""      # 额外动作：""=无；"ban_reject"=先禁用账号再批量拒绝（渠道黑名单 / 分笔4倍 会产生）
+    action: str = ""      # 额外动作：""=无；"ban_reject"=先禁用账号再批量拒绝（渠道黑名单 / 10倍 / 分笔4倍 会产生）
 
     @property
     def multiplier(self) -> Optional[Decimal]:
@@ -257,15 +274,84 @@ def is_split_ban_row(row: Row, cfg: Optional[Dict[str, Any]] = None) -> bool:
     return tw + amt + bal >= td * mul
 
 
-def is_ban_target(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None) -> bool:
-    """这一行要走「先批量禁用、再批量拒绝」吗（渠道黑名单命中 或 分笔4倍命中）。批量禁用的唯一放行条件之一。"""
-    return is_kill_channel(row, site, kill_cfg) or is_split_ban_row(row, split_cfg)
+def tenx_rule_setting(cfg: Optional[Dict[str, Any]]) -> Optional[Decimal]:
+    """ten_x_ban_rule -> 倍数 multiple；关闭 -> None。
+    没有这个键（None / 不是 dict）= 默认（开，10 倍）；enabled 不是 true、multiple<=0、数字写得不对 -> 关。"""
+    merged = dict(TENX_DEFAULTS)
+    if isinstance(cfg, dict):
+        merged.update({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    if merged.get("enabled") is not True:
+        return None
+    try:
+        mul = Decimal(str(merged.get("multiple")))
+    except Exception:
+        return None
+    if not mul.is_finite() or mul <= 0:
+        return None
+    return mul
 
 
-def ban_kind(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None) -> str:
-    """"kill"=渠道黑名单（优先）；"split"=分笔4倍；""=都不是。日志/汇报用来区分两类。"""
+def is_tenx_ban_row(row: Row, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """10 倍规则是否命中这一行（不管账号是不是已禁用、不管金额；网红不算）。
+    缺任何一个数（总充值/总提现/本次提现/提现后余额）-> 不命中；总充值 <= 0 -> 不命中。"""
+    mul = tenx_rule_setting(cfg)
+    if mul is None or is_influencer(row):
+        return False
+    td, tw, amt, bal = row.total_deposit, row.total_withdraw, row.amount, row.balance_after
+    if td is None or tw is None or amt is None or bal is None:
+        return False
+    if not td > 0:
+        return False
+    return amt + bal + tw >= td * mul
+
+
+def net_loss_setting(cfg: Optional[Dict[str, Any]]) -> Optional[Tuple[Decimal, Decimal, Decimal]]:
+    """net_loss_approve_rule -> (min_amount, max_amount, max_multiple)；关闭 -> None。
+    没有这个键 = 默认（开，200 < 提现 <= 20000，1.3 倍）；enabled 不是 true、max_amount<=0、max_multiple<=0、数字写得不对 -> 关。"""
+    merged = dict(NET_DEFAULTS)
+    if isinstance(cfg, dict):
+        merged.update({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    if merged.get("enabled") is not True:
+        return None
+    try:
+        lo = Decimal(str(merged.get("min_amount")))
+        hi = Decimal(str(merged.get("max_amount")))
+        mm = Decimal(str(merged.get("max_multiple")))
+    except Exception:
+        return None
+    if not lo.is_finite() or not hi.is_finite() or not mm.is_finite() or hi <= 0 or hi <= lo or mm <= 0:
+        return None
+    return lo, hi, mm
+
+
+def is_net_loss_row(row: Row, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """净亏放行的「金额条件」是否满足（不含护栏）：四个数都读到、min < 本次提现 <= max、
+    总充值 > 0 且 本次提现 + 提现后余额 + 总提现 <= 总充值 x max_multiple（默认 1.3，含刚好）。网红不算。"""
+    st = net_loss_setting(cfg)
+    if st is None or is_influencer(row):
+        return False
+    lo, hi, mm = st
+    td, tw, amt, bal = row.total_deposit, row.total_withdraw, row.amount, row.balance_after
+    if td is None or tw is None or amt is None or bal is None:
+        return False
+    if not td > 0 or not (lo < amt <= hi):
+        return False
+    return amt + bal + tw <= td * mm
+
+
+def is_ban_target(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None,
+                  tenx_cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """这一行要走「先批量禁用、再批量拒绝」吗（渠道黑名单 / 10倍 / 分笔4倍 命中）。批量禁用的唯一放行条件之一。"""
+    return is_kill_channel(row, site, kill_cfg) or is_tenx_ban_row(row, tenx_cfg) or is_split_ban_row(row, split_cfg)
+
+
+def ban_kind(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None,
+             tenx_cfg: Optional[Dict[str, Any]] = None) -> str:
+    """"kill"=渠道黑名单（优先）；"tenx"=10倍；"split"=分笔4倍；""=都不是。日志/汇报用来区分三类。"""
     if is_kill_channel(row, site, kill_cfg):
         return "kill"
+    if is_tenx_ban_row(row, tenx_cfg):
+        return "tenx"
     if is_split_ban_row(row, split_cfg):
         return "split"
     return ""
@@ -373,7 +459,9 @@ def _base_verdict(row: Row) -> Decision:
 def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: bool = False,
               kill_cfg: Optional[Dict[str, Any]] = None,
               r9_cfg: Optional[Dict[str, Any]] = None,
-              split_cfg: Optional[Dict[str, Any]] = None) -> Decision:
+              split_cfg: Optional[Dict[str, Any]] = None,
+              tenx_cfg: Optional[Dict[str, Any]] = None,
+              net_cfg: Optional[Dict[str, Any]] = None) -> Decision:
     """
     row  : 这一行
     held : 这一行是否在「扣住组」里（由 find_hold_group 算出，要看整站的单）
@@ -381,6 +469,8 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
     ban_reject_enabled : 渠道 14993 规则是否真的出「禁用+拒绝」。第 1 阶段实盘永远传 False。
     kill_cfg : config.json 的 kill_channel_rule（站点+渠道黑名单）；None / enabled 不是 true = 关。
     split_cfg : config.json 的 split_withdraw_ban_rule（分笔提款 4 倍）；None = 用默认（开，30–200，4 倍）。
+    tenx_cfg : config.json 的 ten_x_ban_rule（10 倍禁用驳回）；None = 用默认（开，10 倍）。
+    net_cfg : config.json 的 net_loss_approve_rule（200–20000 净亏直接通过）；None = 用默认（开，200 < 提现 <= 20000）。
     """
     # 00. 站点+渠道黑名单：排在最前面（不看金额、用户类型(含网红)、充提比、关联数）
     chans = kill_channels_for_site(site, kill_cfg)
@@ -399,6 +489,16 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
     # 0. 网红：排在所有通过/驳回规则前面（含 >=350、禁用 2.00），一律留给用户
     if is_influencer(row):
         return _leave("LEAVE_INFLUENCER", "网红，留给你")
+
+    # 0t. 10 倍规则（所有站点；2026-12-12）：排在 渠道黑名单、网红 后面，分笔4倍、提现>=350、净亏放行 前面
+    if is_tenx_ban_row(row, tenx_cfg):
+        mul = tenx_rule_setting(tenx_cfg)
+        tot = row.amount + row.balance_after + row.total_withdraw
+        why = (f"10倍规则（总充值 {row.total_deposit}，本次提现 {row.amount}+提现后余额 {row.balance_after}"
+               f"+总提现 {row.total_withdraw} = {tot} >= {row.total_deposit}x{mul}）")
+        if is_disabled(row):
+            return _reject(TENX_CODE_REJECT_DISABLED, why + "，本人已禁用，只按 2.00 驳回")
+        return Decision(REJECT, TENX_CODE_BAN_REJECT, why + "：先禁用账号，再按 2.00 批量拒绝", ACTION_BAN_REJECT)
 
     # 0a. 分笔提款 4 倍（所有站点；2026-12-12）：排在网红后面、提现>=350 前面
     if is_split_ban_row(row, split_cfg):
@@ -419,6 +519,20 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
                 return Decision(REJECT, "R9_CH_14993_BAN_REJECT",
                                 "r9 渠道 14993：先禁用账号，再按 2.00 批量拒绝（不看金额）", ACTION_BAN_REJECT)
             return _leave("R9_CH_14993_PENDING_BAN", "r9 渠道 14993 待禁用（脚本还没校准）")
+
+    # 0n. 净亏放行（所有站点；2026-12-12）：200 < 本次提现 <= 20000 且 总充值>0 且 本次提现+提现后余额+总提现 <= 总充值x1.3 -> 直接通过。
+    #     排在 黑名单/网红/10倍/分笔4倍/r9 14993 后面，提现>=350 前面。护栏（任何一个不满足就不放行，照原规则往下走）：
+    #     账号没禁用、不在扣住组、同IP<=3 且 同设备<=2 且 同CPF<=2（都读到）、今日充值读到、不是 今日70/110且2次（次数读不到也不放）。
+    if (is_net_loss_row(row, net_cfg) and not is_disabled(row) and not held
+            and row.ip is not None and row.device is not None and row.cpf is not None
+            and row.ip <= 3 and row.device <= 2 and row.cpf <= 2
+            and row.deposit_today is not None
+            and not (row.deposit_today in TODAY_DEPOSIT_LEAVE
+                     and (row.deposit_count is None or row.deposit_count == TODAY_DEPOSIT_LEAVE_COUNT))):
+        lo, hi, mm = net_loss_setting(net_cfg)
+        tot = row.amount + row.balance_after + row.total_withdraw
+        return _pass(NET_CODE_APPROVE,
+                     f"净亏放行（本次提现 {row.amount} 在 {lo}–{hi}，本次提现+提现后余额+总提现 = {tot} <= 总充值 {row.total_deposit}x{mm}）")
 
     # 1. 提现 >= 350（排在禁用前面：手册「只有 提现>=350 和 今日70/110且2次 的不动」）
     if row.amount is None:
@@ -482,11 +596,14 @@ def judge_site(rows: Sequence[Row], ignore_zero_deposit_in_hold_group: bool = Fa
                site: str = "", ban_reject_enabled: bool = False,
                kill_cfg: Optional[Dict[str, Any]] = None,
                r9_cfg: Optional[Dict[str, Any]] = None,
-               split_cfg: Optional[Dict[str, Any]] = None) -> List[Decision]:
+               split_cfg: Optional[Dict[str, Any]] = None,
+               tenx_cfg: Optional[Dict[str, Any]] = None,
+               net_cfg: Optional[Dict[str, Any]] = None) -> List[Decision]:
     """判断一个站读到的全部行（先算扣住组，再逐行判断）。返回和 rows 同样顺序的 Decision 列表。"""
     held = find_hold_group(rows, ignore_zero_deposit=ignore_zero_deposit_in_hold_group)
     return [judge_row(r, held=(i in held), site=site, ban_reject_enabled=ban_reject_enabled, kill_cfg=kill_cfg,
-                                r9_cfg=r9_cfg, split_cfg=split_cfg)
+                                r9_cfg=r9_cfg, split_cfg=split_cfg,
+                      tenx_cfg=tenx_cfg, net_cfg=net_cfg)
             for i, r in enumerate(rows)]
 
 
