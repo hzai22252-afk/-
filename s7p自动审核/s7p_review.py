@@ -16,6 +16,8 @@ s7p_review.py —— s7p（以及以后的 x9s 等同类后台）提现订单「
     （按按钮的提交地址 batch_confiscate / batch_locked / batch_pass + 按钮文字 + 确认文字 三样一起核对）
   * 浏览器原生确认框：只有文字和这次要点的按钮完全一致才点「确定」，其它一律「取消」
   下拉框（状态、每页条数）用选择，不算点击；输入框只清空。
+  （20261211c 新增，不新增任何要点的按钮：快速刷新 = 直接打开 /pay/withdraws?status=0&size=100 这个只读网址再核对，
+   核对不过就自动退回原来的完整流程；浏览器每隔几圈自动重启一次释放内存，登录保存在 browser-profile 里不掉。）
 【永远不点】批量拒绝、批量拉黑、批量封号、重置、导出、每行后面的 通过 / 处理、UID 链接、上级链接、表头排序。
 """
 from __future__ import annotations
@@ -69,6 +71,9 @@ ALLOWED_BATCH = {
     LOCK:       {"label": "批量锁定", "url_suffix": "/batch_locked",     "confirm": "确定批量禁用用户吗？"},
     PASS:       {"label": "批量通过", "url_suffix": "/batch_pass",       "confirm": "确定批量通过选中的提现订单吗？"},
 }
+PENDING_STATUS_VALUE = "0"        # 状态下拉框里「待提现」的 value（READ_JS 也是拿它核对）
+FILTER_TEXT_FIELDS = ("search", "order_no", "card_number", "start_time", "end_time")
+FILTER_SELECT_FIELDS = ("payment_id", "promotion_type_id", "agent_id", "channel_id")
 FORBIDDEN_WORDS = ("拒绝", "拉黑", "封号", "重置", "导出", "删除")
 SUBMIT_ORDER = (CONFISCATE, LOCK, PASS)
 
@@ -111,6 +116,49 @@ def free_local_port() -> int:
         return s.getsockname()[1]
     finally:
         s.close()
+
+
+def browser_rss_mb(user_data_dir: str) -> Optional[float]:
+    """这个浏览器（按 --user-data-dir 认）所有进程占的内存，单位 MB；读不到返回 None（读不到就不按内存重启，只按圈数重启）。
+    只读，不碰任何网页。Linux 读 /proc；Windows 用 PowerShell 查 chrome.exe 的 WorkingSet。"""
+    key = "--user-data-dir=" + user_data_dir
+    try:
+        if os.name == "nt":
+            import subprocess
+            q = user_data_dir.replace("'", "''")
+            cmd = ("$s=(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                   "Where-Object { $_.CommandLine -like '*--user-data-dir=" + q + "*' } | "
+                   "Measure-Object WorkingSetSize -Sum).Sum; if ($s) { [math]::Round($s/1MB) } else { 0 }")
+            out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True,
+                                 text=True, timeout=25, creationflags=0x08000000).stdout.strip()
+            v = float(out)
+            return v if v > 0 else None
+        total = 0
+        page = os.sysconf("SC_PAGE_SIZE")
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    cmdline = fh.read().decode("utf-8", "replace")
+                if key not in cmdline:
+                    continue
+                with open(f"/proc/{pid}/statm") as fh:
+                    total += int(fh.read().split()[1]) * page
+            except (OSError, ValueError, IndexError):
+                continue
+        return round(total / 1048576, 1) if total else None
+    except Exception:
+        return None
+
+
+def need_browser_restart(rounds_since_restart: int, every_rounds: int, rss_mb: Optional[float], max_rss_mb: float) -> str:
+    """要不要在这一圈开头重启浏览器。返回原因文字，空字符串 = 不用重启。"""
+    if every_rounds and rounds_since_restart >= every_rounds:
+        return f"已经连续审了 {rounds_since_restart} 圈"
+    if max_rss_mb and rss_mb is not None and rss_mb > max_rss_mb:
+        return f"浏览器占内存 {rss_mb:.0f}MB，超过 {max_rss_mb:.0f}MB"
+    return ""
 
 
 def _http_get(port: int, path: str, timeout: float = 5.0) -> bytes:
@@ -262,6 +310,10 @@ def is_browser_dead(e: BaseException) -> bool:
     return "has been closed" in m or "Target closed" in m or "Browser closed" in m or "Connection closed" in m
 
 
+class FastPathMiss(Exception):
+    """快速刷新核对没过：不要紧，退回完整流程（重进裸网址 → 选 100 条 → 清筛选 → 待提现 → 搜索）。"""
+
+
 class SiteSkip(Exception):
     """这个站这一圈跳过（登录不上、页面结构不一样、打不开），不影响别的站。"""
 
@@ -289,6 +341,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "site_stuck_s": 300,
     "site_max_s": 1200,
     "payout_column_fallback": "",
+    "fast_path": True,                    # 上一圈这个站审得干净 → 这一圈直接打开带参数的待提现网址（1 次加载），核对不过自动退回完整流程
+    "full_reset_every_rounds": 10,        # 每隔多少圈强制整套完整设置一次（0=不强制）
+    "browser_restart_every_rounds": 5,    # 每审完这么多圈就重启一次浏览器释放内存（登录保存在 browser-profile，不会掉；0=不重启）
+    "browser_max_rss_mb": 3000,           # 浏览器总内存超过这么多 MB，下一圈开头也重启（0=不看内存；读不到内存就忽略）
 }
 SITE_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
@@ -485,6 +541,22 @@ READ_JS = r"""
 }
 """
 
+# 快速刷新后核对筛选区：只有 1 个搜索表单，且除了「状态」以外的筛选全是空的（只读，不点任何东西）
+FAST_CHECK_JS = r"""
+(names) => {
+  const forms = [...document.querySelectorAll('form[action$="/pay/withdraws"][method=get]')]
+    .filter(f => f.querySelector('input[type=submit][value="搜索"]'));
+  if (forms.length !== 1) return {formCount: forms.length, dirty: [], hasStatus: false};
+  const f = forms[0];
+  const dirty = [];
+  for (const n of names) {
+    const e = f.querySelector('[name="' + n + '"]');
+    if (e && e.value !== '') dirty.push(n);
+  }
+  return {formCount: 1, dirty: dirty, hasStatus: !!f.querySelector('select[name=status]')};
+}
+"""
+
 FLASH_JS = r"""
 () => [...document.querySelectorAll('[role=alert], .alert, .toast, #flash, [id*=flash]')]
   .filter(e => !e.closest('dialog')).map(e => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 3)
@@ -504,6 +576,8 @@ class SiteResult:
     table: List[Tuple[Row, Decision]] = field(default_factory=list)
     pages: int = 0
     finished: bool = False
+    fast_used: int = 0          # 这一圈走快速刷新成功的次数
+    fast_fallbacks: int = 0     # 快速刷新核对没过、退回完整流程的次数
 
 
 def summary_text(res: SiteResult, dry_run: bool) -> str:
@@ -616,7 +690,7 @@ def stop_requested() -> bool:
 # ---------------------------------------------------------------------------
 class SiteReviewer:
     def __init__(self, cfg: Dict[str, Any], site: Dict[str, Any], page: Any, logger: Logger, dry_run: bool,
-                 interactive: bool):
+                 interactive: bool, fast_ok: bool = False):
         self.cfg = cfg
         self.site = site
         self.page = page
@@ -629,6 +703,7 @@ class SiteReviewer:
         self.res: Optional[SiteResult] = None
         self.inflight: Optional[Tuple[str, str]] = None      # 正在点的批量按钮（标签页被关时用来提醒回后台核对）
         self.dialog_events: List[Tuple[str, str, str]] = []
+        self.fast_ok = bool(fast_ok)      # 上一圈这个站审得干净才为 True；这一圈只要出过一次错就变回 False
         page.on("dialog", self._on_dialog)
 
     # ---- 原生弹窗：只认一模一样的确认文字，一次性 ----
@@ -710,7 +785,74 @@ class SiteReviewer:
         return data
 
     # ---- 每次的设置：状态=待提现，清空用户ID，100条/页，搜索点两下 ----
+    def fast_setup(self) -> Dict[str, Any]:
+        """快速刷新：直接打开 /pay/withdraws?status=0&size=100（只读的 GET 网址，和筛选表单点「搜索」出来的是同一个列表），
+        只加载 1 次。任何一项核对不过都抛 FastPathMiss，由 setup() 退回完整流程。不点任何按钮。"""
+        p = self.page
+        size = self.site["page_size"]
+        wp = self.site["withdraw_path"]
+        try:
+            resp = p.goto(self.url(wp) + "?status=" + PENDING_STATUS_VALUE + "&size=" + size,
+                          timeout=self.timeout_ms, wait_until="domcontentloaded")
+        except Exception as e:
+            if is_browser_dead(e):
+                raise BrowserDead(str(e)[:120])
+            raise FastPathMiss(f"打开失败 {type(e).__name__}: {str(e).splitlines()[0][:80]}")
+        if resp is not None and resp.status >= 400:
+            raise FastPathMiss(f"HTTP {resp.status}")
+        site_check()
+        if self.on_login_page():
+            raise FastPathMiss("出现登录页")
+        if wp not in urlparse(p.url).path:
+            raise FastPathMiss("没停在提现订单页")
+        try:
+            p.wait_for_selector('table thead th[data-column-key]', state="attached", timeout=self.timeout_ms)
+            p.wait_for_selector('form[action$="/pay/withdraws"][method="get"] input[type="submit"][value="搜索"]',
+                                state="attached", timeout=self.timeout_ms)
+        except Exception as e:
+            if is_browser_dead(e):
+                raise BrowserDead(str(e)[:120])
+            raise FastPathMiss("表格/筛选区没出来")
+        chk = p.evaluate(FAST_CHECK_JS, list(FILTER_TEXT_FIELDS + FILTER_SELECT_FIELDS))
+        if chk.get("formCount") != 1 or not chk.get("hasStatus"):
+            raise FastPathMiss("找不到唯一的搜索筛选区")
+        if chk.get("dirty"):
+            raise FastPathMiss("筛选没清干净：" + "、".join(chk["dirty"]))
+        try:
+            data = self.read()
+        except PageStuck as e:
+            raise FastPathMiss(str(e))
+        if data.get("statusValue") != PENDING_STATUS_VALUE:
+            raise FastPathMiss(f"状态不是待提现（现在是 {data.get('statusValue')}）")
+        if data.get("sizeValue") != size:
+            raise FastPathMiss(f"每页条数是 {data.get('sizeValue')}，不是 {size}")
+        return data
+
     def setup(self) -> Dict[str, Any]:
+        name = self.site["name"]
+        if self.fast_ok:
+            try:
+                data = self.fast_setup()
+                if self.res is not None:
+                    self.res.fast_used += 1
+                return data
+            except (FatalStop, SiteSkip, BrowserDead):
+                raise
+            except Exception as e:
+                raise_if_fired()
+                if is_browser_dead(e):
+                    raise BrowserDead(str(e)[:120])
+                self.fast_ok = False        # 这一圈后面都走完整流程
+                if self.res is not None:
+                    self.res.fast_fallbacks += 1
+                self.L.log(f"[{name}] 快速刷新核对没过（{str(e)[:120]}），退回完整流程")
+        return self.full_setup()
+
+    def settle(self) -> None:
+        """快速刷新只等到 DOM 出来；要勾选/点批量按钮之前，先等页面脚本都加载完（和原来一样等 load）。"""
+        self.page.wait_for_load_state("load", timeout=self.timeout_ms)
+
+    def full_setup(self) -> Dict[str, Any]:
         p = self.page
         name = self.site["name"]
         try:
@@ -844,6 +986,7 @@ class SiteReviewer:
             res.done[kind].extend(rows)
             return False
         p = self.page
+        self.settle()
         self.uncheck_all()
         try:
             for r in rows:
@@ -1026,6 +1169,7 @@ class SiteReviewer:
                 if is_browser_dead(e):
                     raise BrowserDead(str(e)[:120])
                 reloads += 1
+                self.fast_ok = False        # 出过错，这个站这一圈后面都走完整流程
                 msg = f"{type(e).__name__}: {str(e)[:160]}"
                 self.L.log(f"[{name}] 页面卡住/出错：{msg}")
                 if reloads > int(self.cfg.get("max_reloads_per_round", 3)):
@@ -1126,29 +1270,63 @@ def run(args: argparse.Namespace) -> int:
             kwargs["viewport"] = {"width": 1900, "height": 1000}
         if cfg.get("browser_channel"):
             kwargs["channel"] = cfg["browser_channel"]
-        _DEBUG["port"] = free_local_port()      # 浏览器本机调试口（只监听 127.0.0.1），只用来在某个站卡死时关掉它的标签页
-        kwargs["args"] = list(kwargs["args"]) + [f"--remote-debugging-port={_DEBUG['port']}"]
+        base_args = list(kwargs["args"])
         if args.browser_path:
             kwargs["executable_path"] = args.browser_path
         proxy = args.proxy or cfg.get("proxy") or ""
         if proxy:
             kwargs["proxy"] = {"server": proxy}
+
+        def launch_browser() -> Any:
+            """开浏览器（登录保存在 browser-profile 里，重开也不会掉）。第一次开和后面定期重启用的是同一套参数。"""
+            _DEBUG["port"] = free_local_port()      # 浏览器本机调试口（只监听 127.0.0.1），只用来在某个站卡死时关掉它的标签页
+            kwargs["args"] = base_args + [f"--remote-debugging-port={_DEBUG['port']}"]
+            c = p.chromium.launch_persistent_context(udd, **kwargs)
+            c.set_default_timeout(int(float(cfg.get("page_timeout_s", 30)) * 1000))
+            return c
+
         try:
-            ctx = p.chromium.launch_persistent_context(udd, **kwargs)
+            ctx = launch_browser()
         except Exception as e:
             L.log(f"浏览器打不开：{str(e).splitlines()[0][:200]}")
             L.log("常见原因：已经有一个审核窗口在跑（同一个文件夹只能开一个），或者浏览器没装好（双击 安装.bat）。")
             return 1
-        ctx.set_default_timeout(int(float(cfg.get("page_timeout_s", 30)) * 1000))
         start_watchdog(float(cfg.get("stall_exit_s", 900) or 0), L)
         start_site_guard(L)
         pages: Dict[str, Any] = {}
         tids: Dict[str, Optional[str]] = {}
         round_no = 0
+        site_last_ok: set = set()               # 上一圈审得干净（完整审完、没出错、没跳过、没卡住）的站 → 这一圈可以走快速刷新
+        fast_enabled = bool(cfg.get("fast_path", True))
+        full_every = int(cfg.get("full_reset_every_rounds", 10) or 0)
+        restart_every = int(cfg.get("browser_restart_every_rounds", 5) or 0)
+        max_rss = float(cfg.get("browser_max_rss_mb", 3000) or 0)
+        rounds_since_restart = 0
         interval = float(args.interval if args.interval else cfg.get("loop_interval_s", 60))
         try:
             while True:
+                if round_no > 0 and not stop_requested():
+                    why_restart = need_browser_restart(rounds_since_restart, restart_every,
+                                                       browser_rss_mb(udd) if max_rss else None, max_rss)
+                    if why_restart:
+                        L.log(f"重启浏览器释放内存（{why_restart}）；登录保存在 browser-profile 里，不会掉登录。")
+                        pages.clear()
+                        tids.clear()
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+                        touch_progress()
+                        try:
+                            ctx = launch_browser()
+                        except Exception as e:
+                            L.log(f"浏览器重启失败：{str(e).splitlines()[0][:200]}。退出（退出码 {EXIT_STALLED}），循环运行.bat 会自动重开。")
+                            return EXIT_STALLED
+                        touch_progress()
+                        rounds_since_restart = 0
                 round_no += 1
+                rounds_since_restart += 1
+                full_reset_round = bool(full_every and round_no % full_every == 0)
                 start = L.now()
                 L.log(f"===== 第{round_no}圈开始 {start:%Y-%m-%d %H:%M:%S}（UTC{cfg.get('timezone_offset_hours', 4):+g}）=====")
                 fatal = None
@@ -1167,7 +1345,7 @@ def run(args: argparse.Namespace) -> int:
                         continue
                     if s["name"] not in pages:
                         try:
-                            pg = ctx.pages[0] if (not pages and ctx.pages) else ctx.new_page()
+                            pg = ctx.pages[0] if (not pages and ctx.pages) else ctx.new_page()    # 每个站一圈用完就关，所以这里基本总是拿备用空白页
                         except Exception as e:
                             if is_browser_dead(e):
                                 L.log(f"浏览器被关掉或崩溃了：{str(e)[:100]}。退出（退出码 {EXIT_STALLED}），循环运行.bat 会自动重开。")
@@ -1186,7 +1364,8 @@ def run(args: argparse.Namespace) -> int:
                             ctx.new_page()
                     except Exception:
                         pass
-                    rv = SiteReviewer(cfg, s, pages[s["name"]], L, dry_run, interactive=not args.loop)
+                    use_fast = fast_enabled and not full_reset_round and s["name"] in site_last_ok
+                    rv = SiteReviewer(cfg, s, pages[s["name"]], L, dry_run, interactive=not args.loop, fast_ok=use_fast)
                     begin_site(s["name"], s["host"], tids.get(s["name"]),
                                float(cfg.get("site_stuck_s", SITE_STUCK_S) or SITE_STUCK_S),
                                float(cfg.get("site_max_s", SITE_MAX_S) or SITE_MAX_S))
@@ -1233,14 +1412,20 @@ def run(args: argparse.Namespace) -> int:
                         L.log(f"[{s['name']}] 卡了{stuck_min}分钟，跳过，去下一个台子（浏览器不重启，别的站的登录都保留）")
                     all_res.append(res)
                     L.log("\n" + summary_text(res, dry_run))
+                    if res.fast_used or res.fast_fallbacks:
+                        L.log(f"[{s['name']}] 快速刷新：成功 {res.fast_used} 次，退回完整流程 {res.fast_fallbacks} 次", echo=False)
+                    if res.finished and not res.errors and not deadline_hit and not tab_dead and not fatal:
+                        site_last_ok.add(s["name"])        # 干净：下一圈可以快速刷新
+                    else:
+                        site_last_ok.discard(s["name"])    # 出过错/跳过/卡住/没审完：下一圈走完整流程
                     done_names.append(s["name"])
                     save_resume(done_names, f"{start:%H:%M:%S}")
                     pending = any("页面一直没回来" in e for e in res.errors)
                     if tab_dead:
                         pages.pop(s["name"], None)      # 标签页已经没了，下一圈开新的
                         tids.pop(s["name"], None)
-                    elif res.errors and not res.finished and not stop_requested():
-                        # 这个站卡住/跳过了：下一圈换一个干净的标签页。
+                    elif not stop_requested():
+                        # 每个站审完一圈就把它的标签页关掉，下一圈再开新的（不让 26 个标签页的网页一直占着内存）。
                         # 提交后页面没回来的站不去关它的标签页（关一个正忙的页面会把整个浏览器卡住），留着不管。
                         pg_old = pages.pop(s["name"], None)
                         tids.pop(s["name"], None)
