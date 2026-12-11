@@ -57,9 +57,14 @@ class EachRule(unittest.TestCase):
         self.assertEqual(decide(R(20, 10, 0, 0, acct="锁定", agent="")).action, CONFISCATE)
 
     def test_r2_blank_agent_never_touch(self):
-        for row in (R(20, 100, 0, 0, agent=""), R(500, 100, 0, 100, agent="  "), R(20, 10, 0, 0, agent="", device="PC"),
+        # 20261212b：R(500, 100, 0, 100, agent="  ") 空总代充 100 提 0 出 500，命中「固定100」锁定，移到下面单独测
+        for row in (R(20, 100, 0, 0, agent=""), R(20, 10, 0, 0, agent="", device="PC"),
                     R(20, 80, 0, 40, agent=""), R(20, 81, 0, 300, agent="")):
             self.assertEqual(decide(row).action, SKIP_BLANK_AGENT)
+
+    def test_r2_blank_agent_100_0_500_locks_20261212b(self):
+        d = decide(R(500, 100, 0, 100, agent="  "))
+        self.assertEqual((d.action, d.rule), (LOCK, "固定100"))
 
     def test_r2_blank_agent_low_recharge_high_balance_lock(self):
         for row in (R(160, 50, 150, 187.53, agent=""), R(20, 45, 0, 79.8, agent=""), R(500, 80, 0, 40.01, agent=" ")):
@@ -75,11 +80,11 @@ class EachRule(unittest.TestCase):
 
     def test_r3_payout_boundary_200(self):
         self.assertEqual(decide(R(200, 1000, 0, 0)).action, PASS)          # 正好 200 不算超过
-        d = decide(R(200.01, 1000, 0, 0))
+        d = decide(R(200.01, 100, 0, 0))     # S=200.01 > 充值100 x 1.3，不按 20261212b 净亏放行
         self.assertEqual((d.action, d.rule), (LEAVE, "3"))
 
     def test_r3_before_pc(self):
-        self.assertEqual(decide(R(250, 10, 0, 0, device="PC")).rule, "3")
+        self.assertEqual(decide(R(250, 10, 0, 0, device="PC"), {"ten_x_lock_rule": {"enabled": False}}).rule, "3")
 
     def test_r4_pc(self):
         d = decide(R(20, 80, 0, 0, device="PC"))

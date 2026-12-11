@@ -1,0 +1,7 @@
+{
+  "_说明": "这只是 rules 的示例片段，不是完整 config.json，不含任何账号密码/网址。把下面 rules 里要改的项复制到你自己 config.json 的 rules 里；不写就用默认值。",
+  "rules": {
+    "ten_x_lock_rule": {"enabled": true, "multiple": 10},
+    "net_loss_pass_rule": {"enabled": true, "min_payout": 200, "max_payout": 20000, "max_multiple": 1.3}
+  }
+}
