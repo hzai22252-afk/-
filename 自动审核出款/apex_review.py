@@ -198,6 +198,17 @@ class HeaderError(SiteSkip):
     pass
 
 
+class ConfirmPopupStuck(Exception):
+    """点了确认后 30 秒弹窗还没关：本站本圈不再提交，跳过这个站，下一圈再审（整个脚本不停）。
+    带着这一站已经确认过的部分结果（让汇报不漏数）。"""
+    def __init__(self, msg: str, partial: Any):
+        super().__init__(msg)
+        self.partial = partial
+
+
+CONFIRM_CLOSE_WAIT_MS = 30000     # 点确认后最多等弹窗关闭 30 秒（原来 10 秒；后台慢时 10 秒不够）
+
+
 # ---------------------------------------------------------------------------
 # 小工具（纯函数，tests/test_helpers.py 里测）
 # ---------------------------------------------------------------------------
@@ -1174,10 +1185,16 @@ class Reviewer:
             except Exception as e:
                 print(f"  [观察 after-click] 失败（不影响提交）：{type(e).__name__}: {e}", flush=True)
         try:
-            page.locator(self.vis(self.sel["dialog_root"])).first.wait_for(state="hidden", timeout=10000)
-        except Exception:
-            alarm("点了确认但弹窗没关，停下（批量不重试）。")
-            raise FatalStop("确认后弹窗没关")
+            page.locator(self.vis(self.sel["dialog_root"])).first.wait_for(state="hidden", timeout=CONFIRM_CLOSE_WAIT_MS)
+        except Exception as e:
+            if is_closed_error(e):
+                raise                      # 浏览器被关：交给自动恢复
+            self.confirm_in_flight = False
+            print(f"  [{name}] 点了确认后 30 秒弹窗还没关，可能后台慢；不重复提交，本圈跳过这个站，下一圈再审", flush=True)
+            res.notes.append(f"{title}（计划 {plan} 笔）点了确认后 30 秒弹窗还没关：这一批算没确认（不知道交没交上），"
+                             f"确认后弹窗没关，已跳过，下一圈再审。")
+            self._cleanup_after_stuck_confirm(page, site)
+            raise ConfirmPopupStuck("确认后弹窗没关，已跳过，下一圈再审", res)
         if getattr(self, "_first_confirm_observed", False) and not getattr(self, "_first_confirm_after_close", False):
             self._first_confirm_after_close = True
             try:
@@ -1195,6 +1212,24 @@ class Reviewer:
         print(f"  [{name}] {title} 已确认 {plan} 笔（记 {done}）")
         self.check_fatal(page)
 
+
+    def _cleanup_after_stuck_confirm(self, page: Any, site: str) -> None:
+        """确认后弹窗没关时收拾页面：只点「取消」（绝不点确认/确定），再重新打开这个站的提现页。
+        下一圈进站时会照常刷新、重新读表、重新判断：单还在就再审，不在就说明已经交上去了。"""
+        try:
+            shown = [t for t in self.visible_texts(page, self.sel["dialog_root"]) if t]
+            if shown and all(t.strip().startswith((self.txt["title_approve"], self.txt["title_reject"])) for t in shown):
+                self._cancel_dialogs(page)
+                page.wait_for_timeout(1000)
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+        try:
+            page.goto(site_url(self.cfg, site), wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+            print(f"  [{site_short(site)}] 收拾页面时重新打开没成功（{type(e).__name__}），下一圈进站时会照常重新打开", flush=True)
 
     def _observe_after_confirm(self, page: Any, site: str, kind: str, plan: int, confirm: str, tag: str = "after-click") -> None:
         """第一次点确认后只看不点。失败不影响提交和写报告。假页面没有 evaluate 就直接跳过。"""
@@ -2066,6 +2101,14 @@ def run_one_site(rv: "Reviewer", site: str) -> Tuple[SiteResult, Optional[str], 
         else:
             res = SiteResult(site, skipped=str(e))
             print(f"  跳过：{e}")
+    except ConfirmPopupStuck as e:
+        part = e.partial if e.partial is not None else SiteResult(site)
+        res = part
+        res.skipped = None
+        if not any("确认后弹窗没关" in n for n in res.notes):
+            res.notes.append("确认后弹窗没关，已跳过，下一圈再审。")
+        print(f"  跳过剩下的：{e}")
+        kind = "ok"
     except FatalStop as e:
         part = rv.cur if (rv.cur is not None and rv.cur.site == site) else SiteResult(site)
         part.notes.append(f"出错后整个脚本停下：{e}。")
