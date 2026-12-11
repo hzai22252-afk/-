@@ -279,7 +279,7 @@ class Wiring(unittest.TestCase):
     def test_version(self):
         p = os.path.join(HERE, "version.txt")
         if os.path.exists(p):
-            self.assertEqual(read_text(p).strip(), "20261211d")
+            self.assertGreaterEqual(read_text(p).strip(), "20261211d")      # 20261211d 起带这个功能；之后的版本（如 20261212a）也要有
 
 
 if __name__ == "__main__":

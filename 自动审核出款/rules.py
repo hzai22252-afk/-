@@ -13,6 +13,10 @@ rules.py —— APEX 提现订单 待审核 的判断规则（纯函数，不碰
       账号没禁用 -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；本人已禁用 -> 只驳回 2.00。
       黑名单站上读不到「渠道」列 -> 拿不准，留。渠道号去首尾空格后按字符串精确匹配；站点代码=站名横杠前一段，不分大小写。
   0   用户类型含「网红」                 -> 留（排在所有通过/驳回规则前面，禁用也不驳）
+  0a  【2026-12-12 新增，所有站点】分笔提款 4 倍（config.json 的 split_withdraw_ban_rule，默认开）：
+      30 <= 总充值 <= 200 且 总提现 > 0（之前已经提过款，单笔首次提款不触发）
+      且 总提现 + 本次提现 + 提现后余额 >= 总充值 x 4  -> 先「批量禁用」再「批量拒绝」2.00（action=ban_reject）；
+      本人已禁用 -> 只驳回 2.00。排在网红后面、提现>=350 前面（>=350 命中也照样禁用驳回）。30 以下/200 以上/总提现=0 不触发。
   0b  【只在 r9 站】渠道 14993          -> 目标：禁用该账号 + 批量拒绝 2.00（不看金额，>=350 也一样）
       2026-12-04 新规则。第 1 阶段（现在）：规则函数写好了，但实盘一律关着
       （ban_reject_enabled=False）-> 留，原因「r9 渠道 14993 待禁用（脚本还没校准）」。
@@ -70,6 +74,12 @@ KILL_CODE_BAN_REJECT = "KILL_CHANNEL_BAN_REJECT"          # 账号没禁用：�
 KILL_CODE_REJECT_DISABLED = "KILL_CHANNEL_REJECT_DISABLED"  # 本人已禁用：只驳回 2.00
 KILL_CODE_UNREADABLE = "KILL_CHANNEL_UNREADABLE"          # 黑名单站读不到渠道列：留
 
+# 2026-12-12 分笔提款 4 倍规则（所有站点）：总充值 30–200、总提现>0、总提现+本次提现+提现后余额 >= 总充值x4
+SPLIT_CODE_BAN_REJECT = "SPLIT4X_BAN_REJECT"                # 账号没禁用：先禁用，再驳回 2.00
+SPLIT_CODE_REJECT_DISABLED = "SPLIT4X_REJECT_DISABLED"      # 本人已禁用：只驳回 2.00
+SPLIT_DEFAULTS: Dict[str, Any] = {"enabled": True, "min_recharge": 30, "max_recharge": 200, "multiple": 4}
+BAN_REJECT_CODES = (KILL_CODE_BAN_REJECT, SPLIT_CODE_BAN_REJECT)   # 这两类都走「先批量禁用、再批量拒绝 2.00」
+
 # 2026-12-10 内置名单（写在代码里）：一键升级不覆盖用户自己的 config.json，所以名单写进代码，
 # 和 config.json 的 kill_channel_rule.channels 取并集，老配置的电脑升级后也能拿到 9n 26331。
 # 只在规则开着（kill_channel_rule.enabled 是 true）时生效；enabled 是 false -> 整条规则关。
@@ -113,7 +123,7 @@ class Decision:
     verdict: str          # PASS / REJECT / LEAVE
     code: str             # 机器可读的原因代码（测试和统计用）
     reason: str           # 给人看的中文原因
-    action: str = ""      # 额外动作：""=无；"ban_reject"=先禁用账号再批量拒绝（现在只有 渠道黑名单 会产生）
+    action: str = ""      # 额外动作：""=无；"ban_reject"=先禁用账号再批量拒绝（渠道黑名单 / 分笔4倍 会产生）
 
     @property
     def multiplier(self) -> Optional[Decimal]:
@@ -211,6 +221,54 @@ def is_kill_channel(row: Row, site: str, cfg: Optional[Dict[str, Any]]) -> bool:
     """这一行的 站点+渠道号 命中黑名单（规则开着才可能 True）。"""
     chans = kill_channels_for_site(site, cfg)
     return bool(chans) and row.channel is not None and norm_channel(row.channel) in chans
+
+
+def split_rule_setting(cfg: Optional[Dict[str, Any]]) -> Optional[Tuple[Decimal, Decimal, Decimal]]:
+    """split_withdraw_ban_rule -> (min_recharge, max_recharge, multiple)；关闭 -> None。
+    没有这个键（None / 不是 dict）= 用默认值（开，30–200，4 倍）；enabled 是 false、max_recharge<=0、multiple<=0、
+    数字写得不对 -> 关。"""
+    merged = dict(SPLIT_DEFAULTS)
+    if isinstance(cfg, dict):
+        merged.update({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    if merged.get("enabled") is not True:
+        return None
+    try:
+        lo = Decimal(str(merged.get("min_recharge")))
+        hi = Decimal(str(merged.get("max_recharge")))
+        mul = Decimal(str(merged.get("multiple")))
+    except Exception:
+        return None
+    if hi <= 0 or mul <= 0:
+        return None
+    return lo, hi, mul
+
+
+def is_split_ban_row(row: Row, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """分笔提款 4 倍规则是否命中这一行（不管账号是不是已禁用；网红不算）。缺任何一个数 -> 不命中。"""
+    st = split_rule_setting(cfg)
+    if st is None or is_influencer(row):
+        return False
+    lo, hi, mul = st
+    td, tw, amt, bal = row.total_deposit, row.total_withdraw, row.amount, row.balance_after
+    if td is None or tw is None or amt is None or bal is None:
+        return False
+    if not (lo <= td <= hi) or not tw > 0:
+        return False
+    return tw + amt + bal >= td * mul
+
+
+def is_ban_target(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """这一行要走「先批量禁用、再批量拒绝」吗（渠道黑名单命中 或 分笔4倍命中）。批量禁用的唯一放行条件之一。"""
+    return is_kill_channel(row, site, kill_cfg) or is_split_ban_row(row, split_cfg)
+
+
+def ban_kind(row: Row, site: str, kill_cfg: Optional[Dict[str, Any]], split_cfg: Optional[Dict[str, Any]] = None) -> str:
+    """"kill"=渠道黑名单（优先）；"split"=分笔4倍；""=都不是。日志/汇报用来区分两类。"""
+    if is_kill_channel(row, site, kill_cfg):
+        return "kill"
+    if is_split_ban_row(row, split_cfg):
+        return "split"
+    return ""
 
 
 def is_new_user(row: Row) -> Optional[bool]:
@@ -314,13 +372,15 @@ def _base_verdict(row: Row) -> Decision:
 # ---------------------------------------------------------------------------
 def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: bool = False,
               kill_cfg: Optional[Dict[str, Any]] = None,
-              r9_cfg: Optional[Dict[str, Any]] = None) -> Decision:
+              r9_cfg: Optional[Dict[str, Any]] = None,
+              split_cfg: Optional[Dict[str, Any]] = None) -> Decision:
     """
     row  : 这一行
     held : 这一行是否在「扣住组」里（由 find_hold_group 算出，要看整站的单）
     site : 站名（只用来认 r9 站 的渠道 14993 规则；不传 = 不是 r9）
     ban_reject_enabled : 渠道 14993 规则是否真的出「禁用+拒绝」。第 1 阶段实盘永远传 False。
     kill_cfg : config.json 的 kill_channel_rule（站点+渠道黑名单）；None / enabled 不是 true = 关。
+    split_cfg : config.json 的 split_withdraw_ban_rule（分笔提款 4 倍）；None = 用默认（开，30–200，4 倍）。
     """
     # 00. 站点+渠道黑名单：排在最前面（不看金额、用户类型(含网红)、充提比、关联数）
     chans = kill_channels_for_site(site, kill_cfg)
@@ -339,6 +399,16 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
     # 0. 网红：排在所有通过/驳回规则前面（含 >=350、禁用 2.00），一律留给用户
     if is_influencer(row):
         return _leave("LEAVE_INFLUENCER", "网红，留给你")
+
+    # 0a. 分笔提款 4 倍（所有站点；2026-12-12）：排在网红后面、提现>=350 前面
+    if is_split_ban_row(row, split_cfg):
+        lo, hi, mul = split_rule_setting(split_cfg)
+        tot = row.total_withdraw + row.amount + row.balance_after
+        why = (f"分笔提款4倍（总充值 {row.total_deposit} 在 {lo}–{hi}，总提现 {row.total_withdraw}>0，"
+               f"总提现+本次提现+提现后余额 = {tot} >= {row.total_deposit}x{mul}）")
+        if is_disabled(row):
+            return _reject(SPLIT_CODE_REJECT_DISABLED, why + "，本人已禁用，只按 2.00 驳回")
+        return Decision(REJECT, SPLIT_CODE_BAN_REJECT, why + "：先禁用账号，再按 2.00 批量拒绝", ACTION_BAN_REJECT)
 
     # 0b. 只在 r9：渠道 14993 -> 禁用 + 批量拒绝 2.00（不看金额；排在网红后面、其余规则前面）
     if is_r9_site(site, r9_cfg):
@@ -411,11 +481,12 @@ def judge_row(row: Row, held: bool = False, site: str = "", ban_reject_enabled: 
 def judge_site(rows: Sequence[Row], ignore_zero_deposit_in_hold_group: bool = False,
                site: str = "", ban_reject_enabled: bool = False,
                kill_cfg: Optional[Dict[str, Any]] = None,
-               r9_cfg: Optional[Dict[str, Any]] = None) -> List[Decision]:
+               r9_cfg: Optional[Dict[str, Any]] = None,
+               split_cfg: Optional[Dict[str, Any]] = None) -> List[Decision]:
     """判断一个站读到的全部行（先算扣住组，再逐行判断）。返回和 rows 同样顺序的 Decision 列表。"""
     held = find_hold_group(rows, ignore_zero_deposit=ignore_zero_deposit_in_hold_group)
     return [judge_row(r, held=(i in held), site=site, ban_reject_enabled=ban_reject_enabled, kill_cfg=kill_cfg,
-                                r9_cfg=r9_cfg)
+                                r9_cfg=r9_cfg, split_cfg=split_cfg)
             for i, r in enumerate(rows)]
 
 

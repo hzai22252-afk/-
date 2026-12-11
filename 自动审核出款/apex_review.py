@@ -19,6 +19,8 @@ apex_review.py —— APEX 提现订单 待审核 半自动审单脚本（Python
     备注空、无 没收/封号/解封、唯一「确认禁用」）→ 确认 → 重新查询核对账号已禁用 → 再和其他驳回一起 批量拒绝 2.00。
     批量禁用 只许这条规则和 r9 校准用（Reviewer._click_ban_button 里核对）。
   * 页面报错、出现 网络错误/请求失败/身份认证失败 弹窗、出现不认识的弹窗：响铃并停下，不点确定。
+  * 20261212a：分笔提款4倍规则（config.json 的 split_withdraw_ban_rule，默认开，所有站点）：总充值 30–200 且 总提现>0 且
+    总提现+本次提现+提现后余额 >= 总充值x4 -> 先批量禁用再批量拒绝 2.00（本人已禁用只驳回）；排在网红后面、提现>=350 前面。
   * 20261211d：「留给你」的单记下首次发现时间（本地小文件 left_seen.json，0 网络请求、0 等待、不点任何按钮），
     超过 left_overdue_minutes（默认 10 分钟，<=0 关闭）还没处理的：黑窗口红底白字，汇报/日志里写「🔴 超时未处理」。
 """
@@ -471,12 +473,13 @@ class SiteResult:
     left: int = 0
     over350: int = 0
     banned: int = 0                          # 渠道黑名单：真禁成功（禁后查询核对过）的账号数
+    banned_split: int = 0                    # 分笔4倍规则（2026-12-12）：真禁成功（禁后查询核对过）的账号数
     notes: List[str] = field(default_factory=list)       # 异常句子
     table: List[Tuple[Row, Decision]] = field(default_factory=list)
     left_info: Dict[str, Any] = field(default_factory=dict)   # 留单键 -> LO.LeftInfo（首次发现时间、已等分钟、是否超时）
 
     def is_zero(self) -> bool:
-        return not (self.approved or self.rejected or self.left or self.banned)
+        return not (self.approved or self.rejected or self.left or self.banned or self.banned_split)
 
 
 def _counts_text(p: int, r: int, l: int, k: int) -> str:
@@ -502,7 +505,8 @@ def format_report(round_no: int, start: datetime, end: datetime,
             zeros.append(name)
         else:
             lines.append(f"- {name}：{_counts_text(r.approved, r.rejected, r.left, r.over350)}"
-                         + (f"；渠道黑名单禁用 {r.banned} 个号" if r.banned else ""))
+                         + (f"；渠道黑名单禁用 {r.banned} 个号" if r.banned else "")
+                         + (f"；分笔4倍禁用 {r.banned_split} 个号" if r.banned_split else ""))
     if zeros:
         lines.append(f"- {'、'.join(zeros)}：都是 0")
     tp = sum(r.approved for r in results)
@@ -512,7 +516,9 @@ def format_report(round_no: int, start: datetime, end: datetime,
     anomalies.extend(extra)
     tail = " ".join(anomalies) if anomalies else "这圈没有异常。"
     tb = sum(r.banned for r in results)
-    lines.append(f"合计{_counts_text(tp, tr, tl, tk)}" + (f"，渠道黑名单禁用 {tb} 个号" if tb else "") + f"。{tail}")
+    ts = sum(r.banned_split for r in results)
+    lines.append(f"合计{_counts_text(tp, tr, tl, tk)}" + (f"，渠道黑名单禁用 {tb} 个号" if tb else "")
+                 + (f"，分笔4倍禁用 {ts} 个号" if ts else "") + f"。{tail}")
     if next_started:
         lines.append("")
         lines.append(f"第{round_no + 1}圈已经开始了。")
@@ -1469,15 +1475,22 @@ class Reviewer:
         k = self.cfg.get("kill_channel_rule")
         return k if isinstance(k, dict) else {}
 
+    def split_cfg(self) -> Dict[str, Any]:
+        """config.json 的 split_withdraw_ban_rule（分笔提款 4 倍）。没有就是 {}（= 用默认：开，30–200，4 倍）。"""
+        k = self.cfg.get("split_withdraw_ban_rule")
+        return k if isinstance(k, dict) else {}
+
     def _click_ban_button(self, page: Any, site: str, ticked_rows: Sequence[Row]) -> None:
-        """点「批量禁用」的唯一入口，只认这一个按钮文字。只允许两种情况：
+        """点「批量禁用」的唯一入口，只认这一个按钮文字。只允许三种情况：
         (a) 勾上的全是 渠道黑名单（kill_channel_rule 开着、本站+渠道命中、账号还没禁用）的单；
+        (a2) 勾上的全是 分笔提款4倍（split_withdraw_ban_rule 开着、命中、账号还没禁用，所有站点）的单；
+             (a)+(a2) 混着勾也行，只要每一单都命中其中一条；
         (b) r9 上勾上的全是渠道 14993 的单（旧的阶段 A 校准）。"""
-        kill_ok = bool(ticked_rows) and all(rules.is_kill_channel(r, site, self.kill_cfg()) and not rules.is_disabled(r)
-                                            for r in ticked_rows)
+        kill_ok = bool(ticked_rows) and all(rules.is_ban_target(r, site, self.kill_cfg(), self.split_cfg())
+                                            and not rules.is_disabled(r) for r in ticked_rows)
         if not kill_ok:
             if not rules.is_r9_site(site, self.cfg):
-                raise FatalStop(f"批量禁用只允许 渠道黑名单 命中的单 / r9，当前是 {site}")
+                raise FatalStop(f"批量禁用只允许 渠道黑名单 / 分笔4倍 命中的单 / r9，当前是 {site}")
             if not ticked_rows or not all(rules.is_r9_ban_channel(r) for r in ticked_rows):
                 raise FatalStop("勾上的单不全是渠道 14993，不点批量禁用")
         loc = page.locator(".gva-btn-list button").filter(has_text=BAN_BUTTON_TEXT)
@@ -1598,20 +1611,23 @@ class Reviewer:
         return [u for u in re.split(r"[\s,，;；]+", f.first.input_value() or "") if u]
 
     def kill_channel_ban(self, page: Any, site: str, ban_rows: Sequence[Row], res: SiteResult) -> set:
-        """渠道黑名单命中、账号还没禁用的单：按 UID 去重勾上 -> 批量禁用 -> 弹窗逐项核对 -> 确认禁用 -> 重新查询核对。
+        """渠道黑名单 / 分笔4倍 命中、账号还没禁用的单：按 UID 去重勾上 -> 批量禁用 -> 弹窗逐项核对 -> 确认禁用 -> 重新查询核对。
         返回禁后核对确实已禁用的 UID 集合（没做成返回空集合，单子由调用方留到下一圈）。
         只点：勾选框、批量禁用、确认禁用 / 取消、查询。"""
         name = site_short(site)
         uniq: List[Row] = []
         seen: set = set()
         for r in ban_rows:
-            if r.uid and r.uid not in seen and rules.is_kill_channel(r, site, self.kill_cfg()) and not rules.is_disabled(r):
+            if r.uid and r.uid not in seen and rules.is_ban_target(r, site, self.kill_cfg(), self.split_cfg()) \
+                    and not rules.is_disabled(r):
                 seen.add(r.uid)
                 uniq.append(r)
         uniq = uniq[:50]
         if not uniq:
             return set()
         plan = len(uniq)
+        kinds = {r.uid: rules.ban_kind(r, site, self.kill_cfg(), self.split_cfg()) for r in uniq}   # uid -> kill / split
+        tag = "+".join(n for k, n in (("kill", "渠道黑名单"), ("split", "分笔4倍")) if k in kinds.values())
         keys = [r.key for r in uniq]
         info: Dict[str, Any] = {"site": site, "time": datetime.now().isoformat(timespec="seconds"),
                                 "planned": [{"uid": r.uid, "order_no": r.order_no, "amount": str(r.amount),
@@ -1623,8 +1639,8 @@ class Reviewer:
                 self._write_ban_log("killch-ban-skip-", info)
             except Exception:
                 pass
-            res.notes.append(f"渠道黑名单 批量禁用（计划 {plan} 个号）没做：{msg}，这些单留到下一圈。")
-            print(f"  [{name}] 渠道黑名单 批量禁用 没做：{msg}", flush=True)
+            res.notes.append(f"{tag} 批量禁用（计划 {plan} 个号）没做：{msg}，这些单留到下一圈。")
+            print(f"  [{name}] {tag} 批量禁用 没做：{msg}", flush=True)
             return set()
 
         clicked = confirmed = False
@@ -1724,12 +1740,13 @@ class Reviewer:
             self._write_ban_log("killch-ban-", info)
         except Exception:
             pass
-        res.banned += len(ok)
+        res.banned += sum(1 for u in ok if kinds.get(u) == "kill")
+        res.banned_split += sum(1 for u in ok if kinds.get(u) == "split")
         miss = [r for r in uniq if r.uid not in ok]
         if miss:
-            res.notes.append(f"渠道黑名单：点了 确认禁用，但查询后 {len(miss)} 个号账号状态还不是禁用"
+            res.notes.append(f"{tag}：点了 确认禁用，但查询后 {len(miss)} 个号账号状态还不是禁用"
                              f"（{'、'.join(fmt_uid(r.uid) for r in miss)}），这些单这圈不驳回，没重复提交。")
-        print(f"  [{name}] 渠道黑名单 批量禁用 已确认 {plan} 个号，核对已禁用 {len(ok)} 个", flush=True)
+        print(f"  [{name}] {tag} 批量禁用 已确认 {plan} 个号，核对已禁用 {len(ok)} 个", flush=True)
         return ok
 
     def review_site(self, site: str) -> SiteResult:
@@ -1740,7 +1757,8 @@ class Reviewer:
         # 渠道 14993（仅 r9）第 1 阶段：ban_reject_enabled 永远 False（不读配置，防止误开），这类单只会留
         # 2026-12-09：站点+渠道黑名单 kill_channel_rule（config.json，enabled=true 才生效）排在所有规则前面
         decisions = rules.judge_site(rows, self.cfg.get("hold_group_ignore_zero_deposit", False),
-                                     site=site, ban_reject_enabled=False, kill_cfg=self.kill_cfg(), r9_cfg=self.cfg)
+                                     site=site, ban_reject_enabled=False, kill_cfg=self.kill_cfg(), r9_cfg=self.cfg,
+                                     split_cfg=self.split_cfg())
         decisions = [Decision(LEAVE, "R9_CH_14993_PENDING_BAN", "r9 渠道 14993 待禁用（脚本还没校准）")
                      if d.code == "R9_CH_14993_BAN_REJECT" else d for d in decisions]   # 双保险（旧 r9 规则）
         res.table = list(zip(rows, decisions))
@@ -1757,8 +1775,9 @@ class Reviewer:
 
         # --submit：只处理第 1 页读到的单；先驳回，再通过（各提交一次）
         page_rows = list(zip(rows[:first_page], decisions[:first_page]))
-        kill_ban = [r for r, d in page_rows if d.code == rules.KILL_CODE_BAN_REJECT and d.action == rules.ACTION_BAN_REJECT]
-        rej = [r for r, d in page_rows if d.verdict == REJECT and d.code != rules.KILL_CODE_BAN_REJECT]
+        # 渠道黑名单 + 分笔4倍（2026-12-12，所有站点）：都走「先批量禁用、再批量拒绝 2.00」
+        kill_ban = [r for r, d in page_rows if d.code in rules.BAN_REJECT_CODES and d.action == rules.ACTION_BAN_REJECT]
+        rej = [r for r, d in page_rows if d.verdict == REJECT and d.code not in rules.BAN_REJECT_CODES]
         app = [r for r, d in page_rows if d.verdict == PASS]
         # 不在第 1 页的单这圈不动：不算通过/驳回，也不算留（它们留到下一圈）
         res.left = sum(1 for _, d in page_rows if d.verdict == LEAVE)
@@ -1775,8 +1794,12 @@ class Reviewer:
             rej = [r for r in kill_ban if r.uid in ok_uids] + rej
             if failed:
                 fk = {r.key for r in failed}
+                fsplit = {r.key for r in failed if rules.ban_kind(r, site, self.kill_cfg(), self.split_cfg()) == "split"}
                 why = "渠道黑名单：这圈 批量禁用 没做成/没核对上，这单先不驳回，下一圈重新 禁用+驳回"
-                res.table = [(r, Decision(LEAVE, "KILL_CHANNEL_BAN_NOT_DONE", why) if r.key in fk else d) for r, d in res.table]
+                why_s = "分笔4倍：这圈 批量禁用 没做成/没核对上，这单先不驳回，下一圈重新 禁用+驳回"
+                res.table = [(r, (Decision(LEAVE, "SPLIT4X_BAN_NOT_DONE", why_s) if r.key in fsplit
+                                  else Decision(LEAVE, "KILL_CHANNEL_BAN_NOT_DONE", why)) if r.key in fk else d)
+                             for r, d in res.table]
                 res.left += len(failed)
         if rej:
             self.submit_batch(page, site, "reject", rej, res)
@@ -1860,9 +1883,11 @@ class Reviewer:
         second.approved += first.approved
         second.rejected += first.rejected
         second.banned += first.banned
-        if first.approved or first.rejected or first.banned:
+        second.banned_split += first.banned_split
+        if first.approved or first.rejected or first.banned or first.banned_split:
             second.notes.insert(0, f"卡住前已提交：通过 {first.approved}，驳回 {first.rejected}"
-                                   + (f"，渠道黑名单禁用 {first.banned} 个号" if first.banned else "") + "（已算进本站合计）。")
+                                   + (f"，渠道黑名单禁用 {first.banned} 个号" if first.banned else "")
+                                   + (f"，分笔4倍禁用 {first.banned_split} 个号" if first.banned_split else "") + "（已算进本站合计）。")
         for n in first.notes:
             if n not in second.notes:
                 second.notes.append(n)
@@ -2511,6 +2536,8 @@ def _main(args: argparse.Namespace) -> int:
         require_base_domain(cfg)
         km = rules.kill_channel_map(cfg.get("kill_channel_rule"))
         print("渠道黑名单（kill_channel_rule）：" + ("开 " + "；".join(f"{k}→{'/'.join(v)}" for k, v in km.items()) if km else "关"))
+        ss = rules.split_rule_setting(cfg.get("split_withdraw_ban_rule"))
+        print("分笔提款4倍禁用驳回（split_withdraw_ban_rule）：" + (f"开 总充值 {ss[0]}–{ss[1]}，总提现+本次提现+余额 >= {ss[2]}x总充值（所有站点）" if ss else "关"))
         print("配置 OK。要审的站（按顺序）：")
         for s in cfg["sites"]:
             print("  ", site_url(cfg, s))
