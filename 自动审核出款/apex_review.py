@@ -19,6 +19,8 @@ apex_review.py —— APEX 提现订单 待审核 半自动审单脚本（Python
     备注空、无 没收/封号/解封、唯一「确认禁用」）→ 确认 → 重新查询核对账号已禁用 → 再和其他驳回一起 批量拒绝 2.00。
     批量禁用 只许这条规则和 r9 校准用（Reviewer._click_ban_button 里核对）。
   * 页面报错、出现 网络错误/请求失败/身份认证失败 弹窗、出现不认识的弹窗：响铃并停下，不点确定。
+  * 20261211d：「留给你」的单记下首次发现时间（本地小文件 left_seen.json，0 网络请求、0 等待、不点任何按钮），
+    超过 left_overdue_minutes（默认 10 分钟，<=0 关闭）还没处理的：黑窗口红底白字，汇报/日志里写「🔴 超时未处理」。
 """
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
+import left_overdue as LO
 import rules
 from rules import LEAVE, PASS, REJECT, Decision, Row
 
@@ -56,6 +59,7 @@ _ANSI = {
     "bright_green": "\x1b[92m",   # 批量通过 已确认
     "bright_red": "\x1b[91m",     # 批量拒绝 已确认
     "bold_white": "\x1b[1;37m",   # 每圈开始 / 每圈总结
+    "overdue": "\x1b[1;41;97m",  # 留单超时未处理：红底白字（20261211d）
 }
 _RE_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _RE_ROUND_START = re.compile(r"^=+ 第\d+圈开始")
@@ -105,6 +109,8 @@ def _line_color(line: str, in_summary: bool) -> Optional[str]:
     s = line.strip()
     if not s:
         return None
+    if LO.line_is_overdue(line):          # 留单超时：红底白字，优先于别的颜色
+        return "overdue"
     if in_summary or _RE_ROUND_START.match(s) or _RE_ROUND_NEXT.match(s):
         return "bold_white"
     if _RE_SITE_HEADER.match(line):
@@ -156,9 +162,16 @@ def print(*args: Any, sep: Optional[str] = " ", end: Optional[str] = "\n",
             if colored != text:
                 builtins.print(colored, sep=sep, end=end, file=file, flush=flush)
                 return
+        except UnicodeEncodeError:
+            pass
         except Exception:
             pass
-    builtins.print(*args, sep=sep, end=end, file=file, flush=flush)
+    try:
+        builtins.print(*args, sep=sep, end=end, file=file, flush=flush)
+    except UnicodeEncodeError:          # 老式 gbk 控制台打不出 🔴 之类的符号：换成 ? 照样打印，不让脚本因为一个符号停下
+        text = (sep if sep is not None else " ").join(str(a) for a in args)
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        builtins.print(text.encode(enc, "replace").decode(enc, "replace"), end=end, file=file, flush=flush)
 
 
 
@@ -460,6 +473,7 @@ class SiteResult:
     banned: int = 0                          # 渠道黑名单：真禁成功（禁后查询核对过）的账号数
     notes: List[str] = field(default_factory=list)       # 异常句子
     table: List[Tuple[Row, Decision]] = field(default_factory=list)
+    left_info: Dict[str, Any] = field(default_factory=dict)   # 留单键 -> LO.LeftInfo（首次发现时间、已等分钟、是否超时）
 
     def is_zero(self) -> bool:
         return not (self.approved or self.rejected or self.left or self.banned)
@@ -510,6 +524,47 @@ def fmt_uid(uid: str) -> str:
 
 
 
+INCOMPLETE_NOTE_WORDS = ("没审完", "弹窗没关", "重试仍失败", "页面操作出错", "出错后整个脚本停下", "卡住后")
+
+
+def left_order_key(row: Row) -> str:
+    """留单的唯一键：有订单号用订单号，没有就用 UID|提现金额（站点由调用方另外拼）。"""
+    return str(row.order_no) if row.order_no else f"{row.uid}|{row.amount}"
+
+
+def site_review_clean(res: SiteResult, is_fatal_site: bool = False) -> bool:
+    """这个站这一圈是不是「完整正常审完」：跳过 / 没读到表 / 中途出错 / 整体停下，都不算（旧计时保留，不清零）。"""
+    if res.skipped or is_fatal_site:
+        return False
+    return not any(w in str(n) for n in (res.notes or []) for w in INCOMPLETE_NOTE_WORDS)
+
+
+def left_items(res: SiteResult) -> List[Dict[str, Any]]:
+    out = []
+    for row, dec in res.table:
+        if dec.verdict != LEAVE:
+            continue
+        out.append({"key": left_order_key(row), "uid": str(row.uid), "order_no": str(row.order_no or ""),
+                    "amount": str(row.amount), "reason": dec.reason})
+    return out
+
+
+def track_left(tracker: Any, res: SiteResult, is_fatal_site: bool = False) -> Dict[str, Any]:
+    """记录这个站这一圈留单的首次发现时间，返回 {留单键: LeftInfo}。任何异常都当没有（不影响审单）。"""
+    try:
+        return tracker.observe_site(res.site, left_items(res), site_review_clean(res, is_fatal_site), label=site_short(res.site))
+    except Exception:
+        return {}
+
+
+def format_overdue_block(results: Sequence[SiteResult], minutes: float) -> str:
+    """圈末「🔴 超时未处理」区块（纯文本）；没有超时单或功能关闭 → 空串。"""
+    infos: List[Any] = []
+    for r in results:
+        infos.extend((getattr(r, "left_info", None) or {}).values())
+    return LO.overdue_block(infos, minutes)
+
+
 def format_left_list(results: Sequence[SiteResult]) -> str:
     """留给用户的单：先列 >=350，再列其余。没有留单就写「无」。"""
     over, other = [], []
@@ -521,6 +576,9 @@ def format_left_list(results: Sequence[SiteResult]) -> str:
             if dec.verdict != LEAVE:
                 continue
             item = f"{name} {fmt_uid(row.uid)} 提现 {row.amount}，{dec.reason}"
+            info = (getattr(res, "left_info", None) or {}).get(left_order_key(row))
+            if info is not None and info.tag():
+                item += f"  {info.tag()}"
             if rules.over_350(row):
                 over.append(item)
             else:
@@ -2298,6 +2356,8 @@ def run(args: argparse.Namespace) -> int:
             ask("按回车退出（会关闭浏览器）：")
             return 0
 
+        overdue_min = LO.overdue_minutes(cfg)
+        tracker = LO.LeftTracker(os.path.join(HERE, LO.SEEN_FILE_NAME), overdue_min, tz=tz)
         rounds_done = 0
         restart_every = restart_every_rounds(cfg)
         rounds_since_restart = 0
@@ -2340,6 +2400,7 @@ def run(args: argparse.Namespace) -> int:
                                 print("浏览器恢复后仍看不到表格，可能掉登录", flush=True)
                         elif kind == "ok":
                             watch.site_ok()
+                    res.left_info = track_left(tracker, res, fatal is not None)
                     results.append(res)
                     if fatal is not None:
                         break
@@ -2357,9 +2418,13 @@ def run(args: argparse.Namespace) -> int:
                 if dry_run:
                     print("\n【试运行：下面是「计划数」，没有点任何按钮】")
                 print("\n" + report)
-                print("日志：", write_log(cfg, today, round_no, results, report, dry_run))
+                od_block = format_overdue_block(results, overdue_min)
+                print("日志：", write_log(cfg, today, round_no, results, report + ("\n\n" + od_block if od_block else ""), dry_run))
                 left_list = format_left_list(results)
+                if od_block:
+                    left_list = left_list.rstrip() + "\n\n" + od_block
                 print(left_list)
+                tracker.prune_unknown_sites(cfg["sites"])
                 txt_path = resolve_report_txt_path(cfg)
                 print("桌面报告：", append_report_txt(txt_path, report, left_list, round_no))
                 if fatal:

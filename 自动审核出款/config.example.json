@@ -61,6 +61,8 @@
   "_round_delay_s说明": "一圈结束后等几秒再开下一圈（手册是马上开下一圈，试运行时建议保持 5 以上）。",
   "browser_restart_every_rounds": 5,
   "_browser_restart_every_rounds说明": "圈间自动重启浏览器释放内存：每审完几圈，在一整圈全部审完、下一圈开始前，自动关掉浏览器再用同一个 browser-profile 重新打开（登录保存在里面，不会掉）。默认 5；0=关闭。最后一圈、收到 stop.txt 停止时不重启。",
+  "left_overdue_minutes": 10,
+  "_left_overdue_minutes说明": "「留给你」的单超过这么多分钟还没处理 → 红标提醒（黑窗口红底白字；汇报/日志里写「🔴 超时未处理」）。首次发现时间记在脚本目录的 left_seen.json（本地小文件，0 网络请求、0 等待）。0 或负数 = 关闭。",
   "bring_window_to_front": false,
   "_bring_window_to_front说明": "默认 false：脚本切站、重启浏览器时不把窗口拉到最前面，不抢你的键盘鼠标。想恢复自动置顶才改成 true。",
   "reread_wait_s": 0,

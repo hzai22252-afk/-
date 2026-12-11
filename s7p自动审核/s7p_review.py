@@ -16,6 +16,8 @@ s7p_review.py —— s7p（以及以后的 x9s 等同类后台）提现订单「
     （按按钮的提交地址 batch_confiscate / batch_locked / batch_pass + 按钮文字 + 确认文字 三样一起核对）
   * 浏览器原生确认框：只有文字和这次要点的按钮完全一致才点「确定」，其它一律「取消」
   下拉框（状态、每页条数）用选择，不算点击；输入框只清空。
+  （20261211d 新增，不新增任何要点的按钮：「留给你」的单记下首次发现时间（本地小文件 left_seen.json，0 网络请求、0 等待），
+   超过 left_overdue_minutes（默认 10 分钟，<=0 关闭）还没处理的，黑窗口里红底白字、日志里写「🔴 超时未处理」。）
   （20261211c 新增，不新增任何要点的按钮：快速刷新 = 直接打开 /pay/withdraws?status=0&size=100 这个只读网址再核对，
    核对不过就自动退回原来的完整流程；浏览器每隔几圈自动重启一次释放内存，登录保存在 browser-profile 里不掉。）
 【永远不点】批量拒绝、批量拉黑、批量封号、重置、导出、每行后面的 通过 / 处理、UID 链接、上级链接、表头排序。
@@ -38,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+import left_overdue as LO
 import rules
 from rules import CONFISCATE, LOCK, PASS, LEAVE, SKIP_BLANK_AGENT, NOT_PENDING, Row, Decision
 
@@ -344,6 +347,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "fast_path": True,                    # 上一圈这个站审得干净 → 这一圈直接打开带参数的待提现网址（1 次加载），核对不过自动退回完整流程
     "full_reset_every_rounds": 10,        # 每隔多少圈强制整套完整设置一次（0=不强制）
     "browser_restart_every_rounds": 5,    # 每审完这么多圈就重启一次浏览器释放内存（登录保存在 browser-profile，不会掉；0=不重启）
+    "left_overdue_minutes": 10,           # 「留给你」的单超过这么多分钟还没处理 → 红标提醒（<=0 关闭；只记本地小文件，0 网络请求、0 等待）
     "browser_max_rss_mb": 3000,           # 浏览器总内存超过这么多 MB，下一圈开头也重启（0=不看内存；读不到内存就忽略）
 }
 SITE_DEFAULTS: Dict[str, Any] = {
@@ -578,6 +582,7 @@ class SiteResult:
     finished: bool = False
     fast_used: int = 0          # 这一圈走快速刷新成功的次数
     fast_fallbacks: int = 0     # 快速刷新核对没过、退回完整流程的次数
+    left_info: Dict[str, Any] = field(default_factory=dict)   # 订单id -> LO.LeftInfo（首次发现时间、已等分钟、是否超时）
 
 
 def summary_text(res: SiteResult, dry_run: bool) -> str:
@@ -590,7 +595,9 @@ def summary_text(res: SiteResult, dry_run: bool) -> str:
     if res.left:
         lines.append("  留给你的：")
         for row, dec in res.left:
-            lines.append(f"    UID {row.uid}  出款 {rules.fmt(row.payout)}  原因：{dec.reason}")
+            info = (res.left_info or {}).get(row.wid)
+            tag = info.tag() if info is not None else ""
+            lines.append(f"    UID {row.uid}  出款 {rules.fmt(row.payout)}  原因：{dec.reason}" + (f"  {tag}" if tag else ""))
     if res.errors:
         lines.append("  出错：")
         for e in res.errors:
@@ -610,6 +617,33 @@ def round_total_text(results: Sequence[SiteResult], dry_run: bool) -> str:
     if errs:
         lines.append("有出错的站：" + "、".join(errs))
     return "\n".join(lines)
+
+
+def left_items(res: SiteResult) -> List[Dict[str, Any]]:
+    """这个站这一圈的留单，整理成 LeftTracker 要的格式（唯一键 = 订单id wid，站点另外拼）。"""
+    return [{"key": str(row.wid), "uid": str(row.uid), "order_no": str(row.wid),
+             "amount": rules.fmt(row.payout), "reason": dec.reason} for row, dec in res.left]
+
+
+def site_review_clean(res: SiteResult, deadline_hit: bool, tab_dead: bool, fatal: Any) -> bool:
+    """这个站这一圈是不是「完整正常审完」：没审完 / 有错 / 跳过 / 卡住 / 整体出错停下，都不算（旧计时保留，不清零）。"""
+    return bool(res.finished and not res.errors and not deadline_hit and not tab_dead and not fatal)
+
+
+def track_left(tracker: Any, site: str, res: SiteResult, deadline_hit: bool, tab_dead: bool, fatal: Any) -> Dict[str, Any]:
+    """记录这个站这一圈的留单首次发现时间，返回 {订单id: LeftInfo}。任何异常都当没有（不影响审单）。"""
+    try:
+        return tracker.observe_site(site, left_items(res), site_review_clean(res, deadline_hit, tab_dead, fatal))
+    except Exception:
+        return {}
+
+
+def overdue_text(all_res: Sequence[SiteResult], minutes: float) -> str:
+    """圈末「🔴 超时未处理」区块（纯文本）；没有超时单或功能关闭时返回空串。"""
+    infos: List[Any] = []
+    for r in all_res:
+        infos.extend((r.left_info or {}).values())
+    return LO.overdue_block(infos, minutes)
 
 
 def decision_line(row: Row, dec: Decision) -> str:
@@ -639,12 +673,13 @@ class Logger:
         touch_progress()
         line = f"[{self.now():%H:%M:%S}] {msg}"
         if echo:
+            shown = LO.colorize_overdue(line)       # 黑窗口里超时的行红底白字（输出不是控制台时原样）
             try:
-                print(line, flush=True)
+                print(shown, flush=True)
             except UnicodeEncodeError:
-                print(line.encode("gbk", "replace").decode("gbk"), flush=True)
+                print(shown.encode("gbk", "replace").decode("gbk"), flush=True)
         with open(self.path(), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+            f.write(LO.strip_ansi(line) + "\n")        # 日志文件永远是纯文本：不写 ANSI 转义符
 
 
 RESUME_MAX_AGE_S = 3600
@@ -1234,6 +1269,8 @@ def run(args: argparse.Namespace) -> int:
     if PACKAGE_LABEL:
         L.log(f"【{PACKAGE_LABEL}】")
     dry_run = bool(args.dry_run)
+    overdue_min = LO.overdue_minutes(cfg)
+    tracker = LO.LeftTracker(os.path.join(HERE, LO.SEEN_FILE_NAME), overdue_min, tz=L.tz)
     sites = [s for s in cfg["sites"] if s.get("enabled", True)]
     if args.sites:
         want = [x.strip() for x in args.sites.split(",") if x.strip()]
@@ -1410,6 +1447,7 @@ def run(args: argparse.Namespace) -> int:
                         if rv.inflight:
                             res.errors.append(f"卡住时正在点「{rv.inflight[0]}」：{rv.inflight[1]}，可能已提交，这一圈不再重点，请回后台核对")
                         L.log(f"[{s['name']}] 卡了{stuck_min}分钟，跳过，去下一个台子（浏览器不重启，别的站的登录都保留）")
+                    res.left_info = track_left(tracker, s["name"], res, deadline_hit, tab_dead, fatal)
                     all_res.append(res)
                     L.log("\n" + summary_text(res, dry_run))
                     if res.fast_used or res.fast_fallbacks:
@@ -1440,6 +1478,10 @@ def run(args: argparse.Namespace) -> int:
                 if not fatal and not stop_requested():
                     clear_resume()
                 L.log("\n" + round_total_text(all_res, dry_run))
+                od_block = overdue_text(all_res, overdue_min)
+                if od_block:
+                    L.log(od_block)
+                tracker.prune_unknown_sites([x["name"] for x in cfg["sites"]])
                 end = L.now()
                 L.log(f"第{round_no}圈结束 {end:%H:%M:%S}，用时 {int((end - start).total_seconds())} 秒。日志：{L.path()}")
                 if fatal:
