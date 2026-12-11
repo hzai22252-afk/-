@@ -59,6 +59,14 @@ class SiteSkip(Exception):
     """这个站这一圈跳过。"""
 
 
+class ConfirmPopupStuck(SiteSkip):
+    """点了确认（确认拒绝 / 确认禁用）后 30 秒弹框还没关：本站本圈不再提交，跳过这个站，下一圈再审（整个脚本不停）。
+    20261211：原来这里是整个脚本停下等人工。"""
+
+
+CONFIRM_CLOSE_WAIT_MS = 30000     # 点确认后最多等弹框关闭 30 秒（原来驳回 10 秒、禁用 8 秒；后台慢时不够）
+
+
 class HeaderError(SiteSkip):
     pass
 
@@ -1389,10 +1397,11 @@ class BanBot:
             return skip(f"找不到唯一的「{confirm}」，已取消")
         btn.first.click()               # 不重复提交
         try:
-            page.locator(self.vis(self.sel["dialog_root"])).first.wait_for(state="hidden", timeout=10000)
-        except Exception:
-            alarm("点了确认拒绝但弹框没关，停下（不重复提交）。")
-            raise FatalStop("确认后弹框没关")
+            page.locator(self.vis(self.sel["dialog_root"])).first.wait_for(state="hidden", timeout=CONFIRM_CLOSE_WAIT_MS)
+        except Exception as e:
+            if is_closed_error(e):
+                raise                      # 浏览器/页面被关：交给外面的浏览器自动恢复
+            self._stuck_confirm(page, site, res, f"UID {o.uid} 驳回", ban=False)
         print(f"  [{site_short(site)}] 已确认驳回 UID {o.uid}", flush=True)
         return True
 
@@ -1629,7 +1638,13 @@ class BanBot:
                 if en:
                     self.ban_calibrate(view, site, en[:1], rec, res)
         finally:
-            self.close_related(view, site)
+            stuck = sys.exc_info()[0]
+            stuck = stuck is not None and issubclass(stuck, ConfirmPopupStuck)
+            try:
+                self.close_related(view, site)
+            except SiteSkip:
+                if not stuck:          # 确认框没关已经要跳过这个站了，别让「关联列表关不掉」盖掉原因
+                    raise
         # 记住看过的组（只看模式只记在内存里，真跑时还会重新判断）
         k = BR.group_key(site, col, o.uid)
         if rec.decision is not None and rec.decision.action != BR.UNREADABLE:
@@ -1823,10 +1838,12 @@ class BanBot:
             return
         btn.first.click()
         try:
-            c.first.wait_for(state="hidden", timeout=8000)
-        except Exception:
-            alarm("点了禁用确认但确认框没关，停下。")
-            raise FatalStop("禁用确认框没关")
+            c.first.wait_for(state="hidden", timeout=CONFIRM_CLOSE_WAIT_MS)
+        except Exception as e:
+            if is_closed_error(e):
+                raise                      # 浏览器/页面被关：交给外面的浏览器自动恢复
+            rec.note = f"点了禁用确认后 30 秒确认框还没关：这批不算禁成功（不知道禁没禁上），下一圈再看"
+            self._stuck_confirm(page, site, res, f"组 UID {rec.trigger_uid} 禁用", ban=True)
         time.sleep(1.5)
         after = self.read_related(view)[0] or []
         now_dis = {a.uid for a in after if a.disabled}
@@ -1943,10 +1960,11 @@ class BanBot:
             return skip("禁用确认框里确认按钮不唯一，已取消")
         btn.first.click()                          # 不重复提交
         try:
-            c_loc.first.wait_for(state="hidden", timeout=8000)
-        except Exception:
-            alarm("点了禁用确认但确认框没关，停下（不重复提交）。")
-            raise FatalStop("禁用确认框没关")
+            c_loc.first.wait_for(state="hidden", timeout=CONFIRM_CLOSE_WAIT_MS)
+        except Exception as e:
+            if is_closed_error(e):
+                raise                      # 浏览器/页面被关：交给外面的浏览器自动恢复
+            self._stuck_confirm(page, site, res, "主列表直接禁用", ban=True)
         time.sleep(1.5)
         # 禁后核对：重新查询，看这些 UID 的账号状态是不是「禁用」了
         self.query(page, site, res)
@@ -1958,6 +1976,53 @@ class BanBot:
                 res.direct_planned = [p for p in res.direct_planned if p.order.uid != c.order.uid]
             else:
                 res.notes.append(f"UID {c.order.uid} 点了禁用确认，查询后账号状态还不是禁用（没重复提交）")
+
+    def _stuck_confirm(self, page: Any, site: str, res: SiteBan, what: str, ban: bool) -> None:
+        """点了确认后 30 秒弹框还没关：收拾页面、跳过这个站这一圈，整个脚本不停。绝不第二次点确认。"""
+        short = site_short(site)
+        print(f"  [{short}] 点了确认后 30 秒弹框还没关，可能后台慢；不重复提交，本圈跳过这个站，下一圈再审", flush=True)
+        note = f"{what}：点了确认后 30 秒弹框还没关，确认后弹框没关，已跳过，下一圈再审"
+        if note not in res.notes:
+            res.notes.append(note)
+        self._cleanup_after_stuck_confirm(page, site, ban)
+        raise ConfirmPopupStuck("确认后弹框没关，已跳过，下一圈再审")
+
+    def _cleanup_after_stuck_confirm(self, page: Any, site: str, ban: bool) -> None:
+        """只点「取消」（绝不点确认/确定/禁用），再重新打开这个站的提现页。
+        驳回弹框：只有页面上可见的弹框都是「批量拒绝」时才点取消。
+        禁用确认框：只在脚本标记的那个确认框里点取消（不按 Esc，免得把别的框当成确认）。
+        下一圈进站时会照常刷新、重新读表、重新判断：单还在就再审，不在就说明已经交上去了。"""
+        try:
+            if ban:
+                c = page.locator('[data-apexban-confirm="1"]')
+                if c.count():
+                    b = c.first.get_by_role("button", name=self.txt["cancel_button"], exact=True)
+                    if b.count() == 1:
+                        b.first.click(timeout=3000)
+            else:
+                loc = page.locator(self.vis(self.sel["dialog_root"]))
+                n = loc.count()
+                titles = []
+                for i in range(n):
+                    titles += [t.strip() for t in loc.nth(i).locator(self.sel["dialog_title"]).all_inner_texts() if t.strip()]
+                if n and titles and all(t == self.txt["title_reject"] for t in titles):
+                    self._cancel_all(page)
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+        self.visited.discard(site)          # 下次进这个站重新打开页面
+        try:
+            main = self.pages.get(site) or page
+            main.goto(site_url(self.cfg, site), wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+            print(f"  [{site_short(site)}] 收拾页面时重新打开没成功（{type(e).__name__}），下一圈进站时会照常重新打开", flush=True)
+        if page is not self.pages.get(site):
+            try:
+                page.close()                # 关联列表开在脚本自己点出来的新标签页：关掉它
+            except Exception:
+                pass
 
     # ---------------- 一个站 ----------------
     def do_site(self, site: str) -> SiteBan:
@@ -2090,6 +2155,13 @@ def run_one_site(bot: "BanBot", site: str) -> Tuple[SiteBan, Optional[str], str]
     try:
         res = bot.do_site(site)
         kind = "ok"
+    except ConfirmPopupStuck as e:
+        cur = getattr(bot, "cur", None)
+        res = cur if (cur is not None and cur.site == site) else SiteBan(site)
+        if not any("确认后弹框没关" in str(n) for n in res.notes):
+            res.notes.append("确认后弹框没关，已跳过，下一圈再审")
+        print(f"  跳过这个站剩下的，去下一个站：{e}", flush=True)
+        kind = "skip"
     except SiteSkip as e:
         cur = getattr(bot, "cur", None)
         res = cur if (cur is not None and cur.site == site) else SiteBan(site)
