@@ -61,6 +61,8 @@
   "_round_delay_s说明": "一圈结束后等几秒再开下一圈（手册是马上开下一圈，试运行时建议保持 5 以上）。",
   "browser_restart_every_rounds": 5,
   "_browser_restart_every_rounds说明": "圈间自动重启浏览器释放内存：每审完几圈，在一整圈全部审完、下一圈开始前，自动关掉浏览器再用同一个 browser-profile 重新打开（登录保存在里面，不会掉）。默认 5；0=关闭。最后一圈、收到 stop.txt 停止时不重启。",
+  "bring_window_to_front": false,
+  "_bring_window_to_front说明": "默认 false：脚本切站、重启浏览器时不把窗口拉到最前面，不抢你的键盘鼠标。想恢复自动置顶才改成 true。",
   "reread_wait_s": 0,
   "_reread_wait_s说明": "查询后显示 0 条时，等几秒再读一次（不二次点查询、不刷新）。0=不等、也不多读一次，立刻去下一站。关联数显示「-」时的重读不受这项影响。",
   "query_timeout_s": 8,

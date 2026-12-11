@@ -836,10 +836,11 @@ class Reviewer:
 
     def open_site(self, site: str) -> Any:
         page = self.get_page(site)
-        try:
-            page.bring_to_front()
-        except Exception:
-            pass
+        if window_focus_enabled(self.cfg):      # 默认不置顶、不抢焦点（20261211c）
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
         url = site_url(self.cfg, site)
         if site not in self.visited:
             self._goto(page, site)
@@ -1856,8 +1857,23 @@ def write_log(cfg: Dict[str, Any], day: str, round_no: int, results: Sequence[Si
 
 
 
-def show_browser_windows(ctx: Any) -> None:
-    """把脚本的 Chromium 拉到前台并最大化，避免窗口在后台或最小化，桌面上看不见。"""
+def window_focus_enabled(cfg: Any) -> bool:
+    """是否允许脚本把浏览器窗口拉到最前面（抢键盘鼠标焦点）。
+    默认 False：绝不抢焦点。只有 config.json 里明确写 "bring_window_to_front": true 才会置顶。"""
+    try:
+        v = (cfg or {}).get("bring_window_to_front", False)
+    except Exception:
+        return False
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return v is True
+
+
+def show_browser_windows(ctx: Any, cfg: Any = None) -> None:
+    """默认什么都不做（不置顶、不改窗口状态、不抢键盘鼠标焦点）。
+    只有 config.json 里写了 "bring_window_to_front": true 才把 Chromium 拉到前台并最大化。"""
+    if not window_focus_enabled(cfg):
+        return
     try:
         pages = list(getattr(ctx, "pages", []) or [])
     except Exception:
@@ -2062,7 +2078,7 @@ class BrowserKeeper:
                 if attempt + 1 < RELAUNCH_ATTEMPTS:
                     time.sleep(RELAUNCH_RETRY_WAIT_S)
                 continue
-            show_browser_windows(ctx)
+            show_browser_windows(ctx, self.cfg)
             if bot is not None:
                 bot.ctx = ctx
                 bot.pages.clear()
@@ -2104,7 +2120,7 @@ class BrowserKeeper:
                 if attempt + 1 < RELAUNCH_ATTEMPTS:
                     time.sleep(RELAUNCH_RETRY_WAIT_S)
                 continue
-            show_browser_windows(ctx)
+            show_browser_windows(ctx, self.cfg)
             if bot is not None:
                 bot.ctx = ctx
                 bot.pages.clear()
@@ -2251,7 +2267,7 @@ def run(args: argparse.Namespace) -> int:
     with sync_playwright() as p:
         keeper = BrowserKeeper(p, cfg, cfg["sites"], browser_args=["--start-maximized", "--window-position=0,0"])
         ctx = keeper.launch()
-        show_browser_windows(ctx)
+        show_browser_windows(ctx, cfg)
         rv = Reviewer(cfg, ctx, dry_run)
         keeper.bot = rv
         watch = NoTableWatch()
